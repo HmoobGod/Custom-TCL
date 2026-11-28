@@ -9,18 +9,23 @@ from tcl_profiles import GAMES
 G = GAMES[0]
 
 
-class MT8786FakeADB:
+class HardenedMT8786FakeADB:
     def __init__(self):
         self.serial = 'fixture'
         self.writes = []
         self.mode = 'standard'
         self.supported = ['standard', 'performance', 'battery']
-        self.downscale = None
-        self.fps = None
+        self.perf_downscale = None
+        self.perf_fps = None
+        self.battery_downscale = None
+        self.omit_game_readback = False
+        self.extra_game_lines = []
         self.thermal = '0'
         self.fixed_perf = False
-        self.fixed_perf_ignored = False
         self.refresh_rates = 'fps=60.0 fps=90.0'
+        self.version = '100'
+        self.uid = 10123
+        self.path = '/data/app/~~abc/com.fastemulator.gba-xyz'
         self.j = None
 
     def identity(self):
@@ -66,26 +71,41 @@ class MT8786FakeADB:
         if a[1:3] == ('dumpsys', 'power'):
             return f'Power Manager State:\n  mFixedPerformanceModeEnabled={str(self.fixed_perf).lower()}\n'
         if a[1:3] == ('dumpsys', 'display'):
-            return f'DisplayModeRecord{{id=1, width=800, height=1340, {self.refresh_rates}}}\n'
+            return f'DisplayModeRecord{{id=1, width=800, height=1340, {self.refresh_rates}}}\n' if self.refresh_rates else ''
         if a[1:3] == ('service', 'list'):
             return '1 vendor.mediatek.hardware.mtkpower.IMtkPower/default\n2 game\n'
+        if a[1:4] == ('pm', 'list', 'packages'):
+            return f'package:{G} uid:{self.uid}\npackage:com.retroarch uid:10124\npackage:com.retroarch.aarch64 uid:10125'
+        if a[1:3] == ('dumpsys', 'package'):
+            pkg = a[-1]
+            return (
+                f'Package [{pkg}] (x):\n'
+                f'  versionCode={self.version} minSdk=24 targetSdk=34\n'
+                f'  codePath={self.path}\n'
+                f'  User 0: installed=true hidden=false suspended=false enabled=0\n'
+            )
         if a[1:4] == ('cmd', 'game', 'list-modes'):
             p = a[4]
             return f'{p} current mode: {self.mode}, available game modes: [{", ".join(self.supported)}]'
         if a[1:3] == ('dumpsys', 'game'):
-            parts = []
-            if self.downscale is not None:
-                parts.append(f'downscaleFactor={self.downscale}')
-            if self.fps is not None:
-                parts.append(f'fps={self.fps}')
-            return f'GameManagerService:\n  {G}: mode={self.mode} {" ".join(parts)}\n'
+            lines = ['GameManagerService:']
+            if not self.omit_game_readback:
+                if self.perf_downscale is not None or self.perf_fps is not None:
+                    parts = ['mode=performance']
+                    if self.perf_downscale is not None:
+                        parts.append(f'downscaleFactor={self.perf_downscale}')
+                    if self.perf_fps is not None:
+                        parts.append(f'fps={self.perf_fps}')
+                    lines.append(f'  {G}: ' + ' '.join(parts))
+                if self.battery_downscale is not None:
+                    lines.append(f'  {G}: mode=battery downscaleFactor={self.battery_downscale}')
+            lines.extend(self.extra_game_lines)
+            return '\n'.join(lines) + '\n'
         if a[1:4] == ('cmd', 'game', 'set'):
             assert self.j.exists()
             self.writes.append(a)
             if '--downscale' in a:
-                self.downscale = a[a.index('--downscale') + 1]
-            if '--fps' in a:
-                self.fps = int(a[a.index('--fps') + 1])
+                self.perf_downscale = a[a.index('--downscale') + 1]
             return ''
         if a[1:4] == ('cmd', 'game', 'mode'):
             assert self.j.exists()
@@ -94,24 +114,18 @@ class MT8786FakeADB:
             return ''
         if a[1:4] == ('cmd', 'game', 'reset'):
             assert self.j.exists()
+            assert '--mode' in a and a[a.index('--mode') + 1] == 'performance'
             self.writes.append(a)
-            self.downscale = None
-            self.fps = None
-            self.mode = 'standard'
-            return ''
-        if a[1:4] == ('cmd', 'power', 'set-fixed-performance-mode-enabled'):
-            assert self.j.exists()
-            self.writes.append(a)
-            if not self.fixed_perf_ignored:
-                self.fixed_perf = a[4] == 'true'
+            self.perf_downscale = None
+            self.perf_fps = None
             return ''
         raise AssertionError(a)
 
 
-class MT8786PerfTests(unittest.TestCase):
+class HardenedMT8786PerfTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.a = MT8786FakeADB()
+        self.a = HardenedMT8786FakeADB()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -124,58 +138,112 @@ class MT8786PerfTests(unittest.TestCase):
         self.assertEqual(rep['cpu_clusters']['policy6']['cpuinfo_max_freq_khz'], 2000000)
         self.assertIn('Mali-G52', rep['gpu']['gles_line'])
         self.assertEqual(rep['display_refresh_rates_hz'], [60, 90])
-        self.assertEqual(rep['recommended_fps_caps'], [30, 45, 60, 90])
+        self.assertEqual(rep['valid_fps_caps'], [30, 45, 60, 90])
         self.assertEqual(rep['thermal_status'], 'NONE')
-        self.assertTrue(rep['fixed_performance_safe_to_test'])
-        self.assertTrue(rep['hal_presence']['mtkpower_hal'])
-        self.assertTrue(rep['game_mode_compatibility'][G]['supported'])
+        self.assertTrue(rep['service_hints']['mtkpower_service_listed'])
 
-    def test_strict_parsers_fail_closed(self):
-        with self.assertRaises(RuntimeError):
-            m.parse_thermal_status('Permission Denial')
-        with self.assertRaises(RuntimeError):
-            m.parse_thermal_status('Current Status: 0\nCurrent Status: 1\n')
-        with self.assertRaises(RuntimeError):
-            m.parse_fixed_perf_state('Power Manager State:\n  no field here\n')
-        with self.assertRaises(RuntimeError):
-            m.parse_fixed_perf_state('mFixedPerformanceModeEnabled=true mFixedPerformanceModeEnabled=false')
-
-    def test_gpu_intervention_apply_and_restore_roundtrip(self):
+    def test_counterexample_1_preexisting_override_refused_and_battery_mode_preserved(self):
         j = Path(self.tmp.name) / 'gpu.json'
         self.a.j = j
-        prev = m.preview_gpu_intervention(self.a, G, '0.8', 60)
+        self.a.perf_downscale = '0.9'
+        self.a.perf_fps = 30
+        with self.assertRaises(RuntimeError):
+            m.apply_gpu_intervention(self.a, j, G, '0.8')
         self.assertFalse(self.a.writes)
-        self.assertEqual(prev['original_mode'], 'standard')
-
-        res = m.apply_gpu_intervention(self.a, j, G, '0.8', 60)
-        self.assertTrue(res['changed'])
-        self.assertEqual(self.a.mode, 'performance')
-        self.assertEqual(self.a.downscale, '0.8')
-        self.assertEqual(self.a.fps, 60)
-        self.assertTrue(j.exists())
-
-        restored = m.restore_gpu_intervention(self.a, j)
-        self.assertTrue(restored['restored'])
         self.assertFalse(j.exists())
-        self.assertEqual(self.a.mode, 'standard')
-        self.assertIsNone(self.a.downscale)
-        self.assertIsNone(self.a.fps)
 
-    def test_gpu_intervention_rejects_bad_scale_fps_and_external_mode(self):
+        # Preexisting battery-mode override is allowed and preserved by mode-scoped reset
+        self.a.perf_downscale = None
+        self.a.perf_fps = None
+        self.a.battery_downscale = '0.7'
+        m.apply_gpu_intervention(self.a, j, G, '0.8')
+        m.restore_gpu_intervention(self.a, j)
+        self.assertEqual(self.a.battery_downscale, '0.7')
+        self.assertIsNone(self.a.perf_downscale)
+
+    def test_counterexample_2_external_edit_and_package_pin_refused_on_restore(self):
         j = Path(self.tmp.name) / 'gpu.json'
         self.a.j = j
-        with self.assertRaises(ValueError):
-            m.preview_gpu_intervention(self.a, G, '0.5')
-        self.a.refresh_rates = 'fps=60.0'
-        with self.assertRaises(RuntimeError):
-            m.preview_gpu_intervention(self.a, G, '0.8', 45)
-        self.a.refresh_rates = 'fps=60.0 fps=90.0'
-        m.apply_gpu_intervention(self.a, j, G, '0.7')
-        self.a.mode = 'battery'
+        m.apply_gpu_intervention(self.a, j, G, '0.8')
+
+        # External downscale edit to 0.7 -> refuse without writes
+        self.a.perf_downscale = '0.7'
         n = len(self.a.writes)
         with self.assertRaises(RuntimeError):
             m.restore_gpu_intervention(self.a, j)
         self.assertEqual(len(self.a.writes), n)
+        self.a.perf_downscale = '0.8'
+
+        # External FPS edit -> refuse without writes
+        self.a.perf_fps = 30
+        with self.assertRaises(RuntimeError):
+            m.restore_gpu_intervention(self.a, j)
+        self.assertEqual(len(self.a.writes), n)
+        self.a.perf_fps = None
+
+        # Package version change -> refuse without writes
+        self.a.version = '101'
+        with self.assertRaises(RuntimeError):
+            m.restore_gpu_intervention(self.a, j)
+        self.assertEqual(len(self.a.writes), n)
+        self.a.version = '100'
+
+        # Clean restore succeeds once state matches recorded pin/target
+        res = m.restore_gpu_intervention(self.a, j)
+        self.assertTrue(res['restored'])
+        self.assertFalse(j.exists())
+
+    def test_counterexample_3_missing_readback_rejected_and_exact_package_boundary(self):
+        j = Path(self.tmp.name) / 'gpu.json'
+        self.a.j = j
+        self.a.omit_game_readback = True
+        with self.assertRaises(RuntimeError):
+            m.apply_gpu_intervention(self.a, j, G, '0.8')
+        self.assertTrue(j.exists())
+
+        # Exact package token boundary: com.retroarch must NOT match com.retroarch.aarch64
+        dump = 'GameManagerService:\n  com.retroarch.aarch64: mode=performance downscaleFactor=0.7\n'
+        cfg_base = m.parse_game_config(dump, 'com.retroarch')
+        cfg_64 = m.parse_game_config(dump, 'com.retroarch.aarch64')
+        self.assertIsNone(cfg_base['performance_downscale'])
+        self.assertEqual(cfg_64['performance_downscale'], '0.7')
+
+    def test_counterexample_4_unknown_display_returns_no_fps_caps(self):
+        self.assertEqual(m.valid_fps_caps([]), [])
+        self.a.refresh_rates = ''
+        rep = m.probe_mt8786(self.a, [G])
+        self.assertIsNone(rep['display_refresh_rates_hz'])
+        self.assertEqual(rep['valid_fps_caps'], [])
+
+    def test_counterexample_5_contradictory_thermal_status_fails_closed(self):
+        with self.assertRaises(RuntimeError):
+            m.parse_thermal_status('Current Status: 0\nCurrent Status: SEVERE\n')
+        with self.assertRaises(RuntimeError):
+            m.parse_thermal_status('Current Status: 0\nCurrent Status: 1\n')
+        with self.assertRaises(RuntimeError):
+            m.parse_thermal_status('Permission Denial')
+        self.assertEqual(m.parse_thermal_status('Current Status: 0\n'), 'NONE')
+        self.assertEqual(m.parse_thermal_status('Current Status: LIGHT\n'), 'LIGHT')
+
+    def test_gpu_intervention_full_apply_and_scoped_restore_roundtrip(self):
+        j = Path(self.tmp.name) / 'gpu.json'
+        self.a.j = j
+        prev = m.preview_gpu_intervention(self.a, G, '0.8')
+        self.assertFalse(self.a.writes)
+        self.assertEqual(prev['pin']['uid'], 10123)
+
+        res = m.apply_gpu_intervention(self.a, j, G, '0.8')
+        self.assertTrue(res['changed'])
+        d = json.loads(j.read_text(encoding='utf-8'))
+        self.assertEqual(d['schema'], 'gpu-int-2')
+        self.assertEqual(d['pin']['version'], '100')
+        self.assertEqual(res['readback']['performance_downscale'], '0.8')
+
+        rest = m.restore_gpu_intervention(self.a, j)
+        self.assertTrue(rest['restored'])
+        self.assertFalse(j.exists())
+        self.assertEqual(self.a.mode, 'standard')
+        self.assertIsNone(self.a.perf_downscale)
 
     def test_gpu_operation_conflicts_with_game_journal(self):
         folder = Path(self.tmp.name)
@@ -184,39 +252,22 @@ class MT8786PerfTests(unittest.TestCase):
             m.gpu_operation(self.a, folder, 'apply', G, '0.8')
         self.assertFalse(self.a.writes)
 
-    def test_fixed_perf_thermal_gate_and_roundtrip(self):
-        j = Path(self.tmp.name) / 'fp.json'
+    def test_gpu_intervention_rejects_bad_scale_and_external_mode(self):
+        j = Path(self.tmp.name) / 'gpu.json'
         self.a.j = j
-        # Refuse when thermal status is MODERATE (2)
-        self.a.thermal = '2'
+        with self.assertRaises(ValueError):
+            m.preview_gpu_intervention(self.a, G, '0.5')
+        m.apply_gpu_intervention(self.a, j, G, '0.7')
+        self.a.mode = 'battery'
+        n = len(self.a.writes)
         with self.assertRaises(RuntimeError):
-            m.apply_fixed_perf(self.a, j)
-        self.assertFalse(j.exists())
-        self.assertFalse(self.a.writes)
+            m.restore_gpu_intervention(self.a, j)
+        self.assertEqual(len(self.a.writes), n)
 
-        # Succeed when thermal status is NONE (0)
-        self.a.thermal = '0'
-        res = m.apply_fixed_perf(self.a, j)
-        self.assertTrue(res['changed'])
-        self.assertTrue(self.a.fixed_perf)
-        self.assertTrue(j.exists())
-
-        rest = m.restore_fixed_perf(self.a, j)
-        self.assertTrue(rest['restored'])
-        self.assertFalse(self.a.fixed_perf)
-        self.assertFalse(j.exists())
-
-    def test_fixed_perf_unsupported_readback_fails_closed(self):
-        j = Path(self.tmp.name) / 'fp.json'
-        self.a.j = j
-        self.a.fixed_perf_ignored = True
-        with self.assertRaises(RuntimeError):
-            m.apply_fixed_perf(self.a, j)
-        self.assertTrue(j.exists())
-        self.a.fixed_perf_ignored = False
-        rest = m.restore_fixed_perf(self.a, j)
-        self.assertTrue(rest['restored'])
-        self.assertFalse(j.exists())
+    def test_no_indefinite_fixed_perf_mutation_exposed(self):
+        self.assertFalse(hasattr(m, 'apply_fixed_perf'))
+        self.assertFalse(hasattr(m, 'fixed_perf_operation'))
+        self.assertFalse(m.parse_fixed_perf_state('mFixedPerformanceModeEnabled=false'))
 
 
 if __name__ == '__main__':

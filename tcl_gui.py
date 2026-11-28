@@ -19,7 +19,7 @@ from tcl_system import apply as apply_packages, restore as restore_packages
 from tcl_remove import RECOMMENDED, ADVANCED, catalog as removal_catalog, preview as removal_preview, operation as removal_operation
 from tcl_oem import DISABLE_CANDIDATES as CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
 from tcl_background import TARGETS as BACKGROUND_TARGETS, preview as background_preview, apply as background_apply, restore as background_restore
-from tcl_mtk_perf import DOWNSCALES, probe_mt8786, preview_gpu_intervention, gpu_operation, fixed_perf_operation
+from tcl_mtk_perf import DOWNSCALES, probe_mt8786, preview_gpu_intervention, gpu_operation
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
 
@@ -59,8 +59,8 @@ class App:
         ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore selected',lambda:self.mutate('oem',True));self.button(oem,'Restore all',lambda:self.mutate('oem',True,True))
         bg=ttk.LabelFrame(frame,text='Optional background restriction — keep app installed',padding=6);bg.pack(fill='x',pady=4)
         ttk.Combobox(bg,textvariable=self.background,values=BACKGROUND_TARGETS,state='readonly',width=30).pack(side='left');self.button(bg,'Check background',self.background_check);self.button(bg,'Restrict background',lambda:self.mutate('background'));self.button(bg,'Restore background',lambda:self.mutate('background',True))
-        mtk=ttk.LabelFrame(frame,text='MT8786 CPU/GPU performance — reversible Android 14 Game scale & thermal-gated Fixed Perf',padding=6);mtk.pack(fill='x',pady=4)
-        ttk.Combobox(mtk,textvariable=self.downscale,values=DOWNSCALES,state='readonly',width=6).pack(side='left');self.button(mtk,'GPU preview',self.gpu_preview);self.button(mtk,'Apply GPU scale',lambda:self.mtk_gpu(False));self.button(mtk,'Restore GPU scale',lambda:self.mtk_gpu(True));self.button(mtk,'Fixed perf on',lambda:self.mtk_fixed_perf(False));self.button(mtk,'Fixed perf off',lambda:self.mtk_fixed_perf(True))
+        mtk=ttk.LabelFrame(frame,text='MT8786 GPU backbuffer scale — reversible Android 14 downscale (no FPS cap)',padding=6);mtk.pack(fill='x',pady=4)
+        ttk.Combobox(mtk,textvariable=self.downscale,values=DOWNSCALES,state='readonly',width=6).pack(side='left');self.button(mtk,'GPU preview',self.gpu_preview);self.button(mtk,'Apply GPU scale',lambda:self.mtk_gpu(False));self.button(mtk,'Restore GPU scale',lambda:self.mtk_gpu(True))
         controls=ttk.LabelFrame(frame,text='Benchmark — repeat identical workload before / after',padding=8); controls.pack(fill='x')
         for i,(label,var,width) in enumerate([('Workload',self.workload,32),('Profile',self.profile,18),('Samples',self.count,5),('Seconds',self.seconds,5)]):
             ttk.Label(controls,text=label).grid(row=0,column=i,sticky='w'); ttk.Entry(controls,textvariable=var,width=width).grid(row=1,column=i,sticky='ew',padx=(0,8)); controls.columnconfigure(i,weight=1 if i<2 else 0)
@@ -151,14 +151,9 @@ class App:
     def mtk_gpu(self,restore=False):
         if self.busy:return
         p=self.game.get();d=self.downscale.get()
-        msg='Restore recorded GPU backbuffer scale intervention?' if restore else f'Apply Android 14 GPU backbuffer downscale ({d}) for {p}?\nReduces Mali-G52 GPU load; restart target app after applying. Reversible via cmd game reset.'
+        msg='Restore recorded GPU backbuffer scale intervention (mode-scoped reset)?' if restore else f'Apply Android 14 GPU backbuffer downscale ({d}) for {p}?\nRestart target app after applying; benefit depends on app/OEM support. Reversible via mode-scoped cmd game reset.'
         if not messagebox.askyesno('MT8786 GPU intervention',msg):return
         self.run_device(lambda a:gpu_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'apply',p,d))
-    def mtk_fixed_perf(self,restore=False):
-        if self.busy:return
-        msg='Disable Android 14 Fixed-Performance mode and archive journal?' if restore else 'Enable Android 14 PowerManager Fixed-Performance mode (thermal-gated; preserves thermald/MTK thermal protection; resets on reboot)?'
-        if not messagebox.askyesno('MT8786 Fixed-Performance mode',msg):return
-        self.run_device(lambda a:fixed_perf_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'apply'))
     def oem_check(self):
         p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
     def mutate(self,kind,restore=False,restore_all=False):

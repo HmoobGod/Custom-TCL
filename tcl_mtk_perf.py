@@ -1,24 +1,22 @@
-"""MediaTek MT8786V/N (Helio G80 / Mali-G52 MC2) CPU/GPU performance mechanisms
-and exact Android 14 (8188X / 8REI) firmware compatibility tooling.
+"""MediaTek MT8786V/N (Helio G80 / Mali-G52 MC2) GPU backbuffer downscale intervention
+and read-only Android 14 (8188X / 8REI) firmware compatibility audit.
 
-Provides three distinct, non-root, safeguard-compliant capabilities:
-1. `probe_mt8786(adb)`: Read-only hardware & firmware compatibility profiler
-   covering Cortex-A55/A75 cpufreq clusters, Mali-G52 GPU/GLES/Vulkan/ANGLE,
-   MediaTek mtkpower@1.0 / fpsgo / thermal HAL status, display refresh rates,
-   PowerManager fixed-performance readiness, and Game Mode intervention readiness.
-2. `preview_gpu_intervention` / `apply_gpu_intervention` / `restore_gpu_intervention`:
-   Reversible Android 14 `cmd game set` WindowManager backbuffer downscaling
-   (0.9 / 0.8 / 0.7 — up to ~30% GPU load reduction on Mali-G52 MC2) and optional
-   integer-divisor FPS pacing for allowlisted game/emulator packages, with strict
-   readback verification and pre-write durable journal (`gpu-int-1`).
-3. `preview_fixed_perf` / `apply_fixed_perf` / `restore_fixed_perf`:
-   Reversible Android 14 PowerManager `set-fixed-performance-mode-enabled` toggle
-   (backed by `vendor.mediatek.hardware.mtkpower@1.0-service` `Mode.FIXED_PERFORMANCE`),
-   strictly gated by `dumpsys thermalservice` (refuses when thermal status >= MODERATE),
-   preserving all thermal protection daemons (`thermald`, `thermalloadalgod`), with
-   pre-write durable journal (`fixed-perf-1`) and full readback verification.
-
-Never modifies thermal limits, clocks via root, protected apps, or Photos state.
+Corrected per independent review (12lCIDTCZRV2B6ngYD9QDTlkslFoviRSO):
+- Prioritizes genuine, reversible Android 14 GPU backbuffer resolution downscaling
+  (`cmd game set --mode performance --downscale <0.9|0.8|0.7> --user 0 <pkg>`)
+  without automatic FPS capping and without indefinite global Fixed-Performance mode.
+- Pins exact per-user package identity (`uid`, `version`, `path`, `installed`, `enabled`).
+- Uses exact package-boundary and mode-scoped (`performance`) `dumpsys game` parsing
+  (never matches package substrings or conflates multiple modes).
+- Refuses to overwrite any preexisting `performance`-mode override whose provenance
+  cannot be proven; requires positive non-None downscale readback on `apply`.
+- Uses mode-scoped `cmd game reset --mode performance --user 0 <pkg>` on restore
+  (never unscoped reset), refuses to overwrite external intervention edits, and
+  verifies both mode restoration and intervention absence before archiving.
+- `parse_thermal_status` parses numeric and named statuses in a single pass and fails
+  closed on contradictory or duplicate lines; `valid_fps_caps([])` returns `[]`.
+- Read-only `probe_mt8786` reports missing readings as `None` (unknown) and HAL
+  service-list matches as hints rather than confirmed capability.
 """
 import argparse
 import json
@@ -45,21 +43,27 @@ SAFE_THERMAL_STATUSES = frozenset(('NONE', 'LIGHT'))
 
 
 def parse_thermal_status(raw):
-    """Strictly parse current thermal status from `dumpsys thermalservice`."""
+    """Strictly parse current thermal status from `dumpsys thermalservice`.
+
+    Evaluates numeric and named status lines in a single pass so contradictory
+    entries (e.g. `Current Status: 0` alongside `Current Status: SEVERE`) fail closed.
+    """
     text = raw or ''
     if not text or re.search(r'permission denial|permission denied|can.t find service|error:', text, re.I):
         raise RuntimeError('Thermal service unavailable')
-    m = re.findall(r'^\s*Current Status:\s*([0-6])\s*$', text, re.M)
-    if len(m) == 1:
-        return THERMAL_LEVELS[m[0]]
-    m_named = re.findall(r'^\s*Current Status:\s*(NONE|LIGHT|MODERATE|SEVERE|CRITICAL|EMERGENCY|SHUTDOWN)\s*$', text, re.M)
-    if len(m_named) == 1:
-        return m_named[0]
-    raise RuntimeError('Missing or ambiguous thermal status')
+    matches = re.findall(
+        r'^\s*Current Status:\s*([0-6]|NONE|LIGHT|MODERATE|SEVERE|CRITICAL|EMERGENCY|SHUTDOWN)\s*$',
+        text,
+        re.M,
+    )
+    if len(matches) != 1:
+        raise RuntimeError('Missing, duplicate, or contradictory thermal status')
+    token = matches[0]
+    return THERMAL_LEVELS.get(token, token)
 
 
 def parse_fixed_perf_state(raw):
-    """Strictly parse `mFixedPerformanceModeEnabled` from `dumpsys power`."""
+    """Strictly parse `mFixedPerformanceModeEnabled` from `dumpsys power` (read-only)."""
     text = raw or ''
     if not text or re.search(r'permission denial|permission denied|can.t find service|error:', text, re.I):
         raise RuntimeError('Power service unavailable')
@@ -81,29 +85,88 @@ def parse_refresh_rates(raw):
 
 
 def valid_fps_caps(refresh_rates):
-    """Return supported FPS caps that cleanly divide at least one display refresh rate."""
+    """Return supported FPS caps that cleanly divide a known panel refresh rate.
+
+    Returns `[]` when display refresh rates are unknown/empty (fail closed).
+    """
     if not refresh_rates:
-        return list(FPS_CAPS)
+        return []
     return [fps for fps in FPS_CAPS if any(hz >= fps and hz % fps == 0 for hz in refresh_rates)]
 
 
+def pin_game_package(adb, package):
+    """Establish exact per-user package identity (uid, version, path, installed, enabled)."""
+    game_package(package)
+    raw = adb.run('shell', 'pm', 'list', 'packages', '-U', '--user', '0')
+    rows = [re.fullmatch(r'package:([A-Za-z0-9_.]+)\s+uid:(\d+)', x.strip()) for x in raw.splitlines() if x.strip()]
+    if not rows or not all(rows):
+        raise RuntimeError('Package UID inventory unavailable')
+    pairs = [(m[1], int(m[2])) for m in rows]
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise RuntimeError('Duplicate package inventory entry')
+    uids = [u for k, u in pairs if k == package]
+    if len(uids) != 1 or not 10000 <= uids[0] <= 19999:
+        raise RuntimeError('Target game package missing or non-app UID')
+    dump = adb.run('shell', 'dumpsys', 'package', package)
+    if len(re.findall(r'^\s*Package \[' + re.escape(package) + r'\]\s*\(', dump, re.M)) != 1:
+        raise RuntimeError('Ambiguous package header')
+    paths = re.findall(r'^\s*codePath=(\S+)\s*$', dump, re.M)
+    versions = re.findall(r'^\s*versionCode=(\d+)(?:\s.*)?$', dump, re.M)
+    if len(paths) != 1 or len(versions) != 1:
+        raise RuntimeError('Package path/version not established')
+    user = re.findall(r'^[ \t]*User 0:[ \t]+([^ \t\r\n][^\r\n]*)', dump, re.M)
+    if len(user) != 1:
+        raise RuntimeError('Ambiguous primary user state')
+    installed = re.findall(r'\binstalled=(true|false)\b', user[0])
+    enabled = re.findall(r'\benabled=([0-4])\b', user[0])
+    if installed != ['true'] or len(enabled) != 1 or int(enabled[0]) not in (0, 1):
+        raise RuntimeError('Target game package not installed or disabled')
+    return {'uid': uids[0], 'version': versions[0], 'path': paths[0]}
+
+
 def parse_game_config(raw, package):
-    """Parse active Android 14 `dumpsys game` entry for `package` if present."""
+    """Strictly parse `performance`-mode override for exact `package` from `dumpsys game`.
+
+    - Rejects missing/error output or output without a `GameManagerService` header.
+    - Matches exact package token boundaries (never matches package substrings).
+    - Isolates `mode=performance` / `mode=2` entries from `standard`/`battery` entries.
+    """
     text = raw or ''
     if not text or re.search(r'permission denial|permission denied|can.t find service|error:', text, re.I):
         raise RuntimeError('Game service unavailable')
-    # Match lines referencing this package's game mode config / intervention
-    pkg_lines = [line.strip() for line in text.splitlines() if package in line]
-    downscale = None
-    fps = None
-    for line in pkg_lines:
-        dm = re.search(r'\bdownscaleFactor=([0-9]+(?:\.[0-9]+)?)\b', line)
-        if dm:
-            downscale = dm.group(1)
-        fm = re.search(r'\bfps=([0-9]+)\b', line)
-        if fm:
-            fps = int(fm.group(1))
-    return {'observed_lines': len(pkg_lines), 'downscale': downscale, 'fps': fps}
+    if not re.search(r'GameManagerService|Game Mode', text, re.I):
+        raise RuntimeError('Unrecognized dumpsys game output')
+
+    boundary = re.compile(r'(?<![A-Za-z0-9_.])' + re.escape(package) + r'(?![A-Za-z0-9_.])')
+    matched_lines = [line.strip() for line in text.splitlines() if boundary.search(line)]
+
+    perf_downscales = []
+    perf_fps = []
+    other_mode_overrides = False
+
+    for line in matched_lines:
+        is_perf = bool(re.search(r'\bmode=(?:performance|2)\b', line, re.I))
+        is_other = bool(re.search(r'\bmode=(?:standard|battery|1|3|0)\b', line, re.I))
+        dm = re.findall(r'\bdownscaleFactor=([0-9]+(?:\.[0-9]+)?)\b', line)
+        fm = re.findall(r'\bfps=([0-9]+)\b', line)
+        if is_perf:
+            perf_downscales.extend(dm)
+            perf_fps.extend(int(v) for v in fm if int(v) > 0)
+        elif is_other and (dm or fm):
+            other_mode_overrides = True
+        elif dm or fm:
+            # Override on exact package line without explicit mode label: ambiguous -> fail closed.
+            raise RuntimeError('Ambiguous un-scoped game override line in dumpsys game')
+
+    if len(perf_downscales) > 1 or len(perf_fps) > 1:
+        raise RuntimeError('Duplicate performance-mode override entries in dumpsys game')
+
+    return {
+        'matched_lines': len(matched_lines),
+        'performance_downscale': perf_downscales[0] if perf_downscales else None,
+        'performance_fps': perf_fps[0] if perf_fps else None,
+        'other_mode_overrides': other_mode_overrides,
+    }
 
 
 def _read_cpufreq_clusters(adb):
@@ -140,19 +203,22 @@ def _read_gpu_info(adb):
         'gles_line': gles.group(1).strip() if gles else None,
         'vulkan_line': vulkan.group(0).strip() if vulkan else None,
         'angle_line': angle.group(0).strip() if angle else None,
-        'devfreq_nodes': devfreq,
+        'devfreq_nodes': devfreq if devfreq_raw else None,
         'ged_gx_game_mode_readable': ged_enabled.strip() if ged_enabled and re.fullmatch(r'-?\d+', ged_enabled.strip()) else None,
     }
 
 
 def probe_mt8786(adb, packages=GAMES):
-    """Read-only MediaTek MT8786V/N CPU/GPU & Android 14 firmware compatibility audit."""
+    """Read-only MediaTek MT8786V/N CPU/GPU & Android 14 firmware compatibility audit.
+
+    Missing readings are reported as `None` (unknown), never as `False` or proof of support.
+    """
     ident = adb.identity()
     for p in packages:
         game_package(p)
-    platform = (optional(adb, 'getprop', 'ro.board.platform') or '').strip()
-    hardware = (optional(adb, 'getprop', 'ro.hardware') or '').strip()
-    soc_model = (optional(adb, 'getprop', 'ro.soc.model') or '').strip()
+    platform = (optional(adb, 'getprop', 'ro.board.platform') or '').strip() or None
+    hardware = (optional(adb, 'getprop', 'ro.hardware') or '').strip() or None
+    soc_model = (optional(adb, 'getprop', 'ro.soc.model') or '').strip() or None
     clusters = _read_cpufreq_clusters(adb)
     gpu = _read_gpu_info(adb)
 
@@ -169,14 +235,13 @@ def probe_mt8786(adb, packages=GAMES):
         fixed_perf_enabled = None
 
     display_raw = optional(adb, 'dumpsys', 'display') or ''
-    refresh_rates = parse_refresh_rates(display_raw)
+    refresh_rates = parse_refresh_rates(display_raw) if display_raw else None
 
-    services_raw = optional(adb, 'service', 'list') or ''
-    hal_presence = {
-        'mtkpower_hal': 'mtkpower' in services_raw.lower(),
-        'power_service': bool(power_raw),
-        'thermal_service': thermal_status is not None,
-        'game_service': 'game' in services_raw.lower(),
+    services_raw = optional(adb, 'service', 'list')
+    service_hints = {
+        'mtkpower_service_listed': ('mtkpower' in services_raw.lower()) if services_raw else None,
+        'game_service_listed': ('game' in services_raw.lower()) if services_raw else None,
+        'note': 'Service-list presence is a hint only, not confirmed HAL mode support.',
     }
 
     game_compat = {}
@@ -185,7 +250,7 @@ def probe_mt8786(adb, packages=GAMES):
             st = game_status(adb, p)
             game_compat[p] = {'supported': True, 'current': st['current'], 'modes': st['supported']}
         except Exception as exc:
-            game_compat[p] = {'supported': False, 'reason': str(exc)}
+            game_compat[p] = {'supported': None, 'reason': str(exc)}
 
     if adb.identity() != ident:
         raise RuntimeError('Device changed')
@@ -193,84 +258,88 @@ def probe_mt8786(adb, packages=GAMES):
     return {
         'device': ident,
         'soc': {'platform': platform, 'hardware': hardware, 'soc_model': soc_model},
-        'cpu_clusters': clusters,
+        'cpu_clusters': clusters or None,
         'gpu': gpu,
         'display_refresh_rates_hz': refresh_rates,
-        'recommended_fps_caps': valid_fps_caps(refresh_rates),
+        'valid_fps_caps': valid_fps_caps(refresh_rates) if refresh_rates else [],
         'thermal_status': thermal_status,
         'fixed_performance_mode_enabled': fixed_perf_enabled,
-        'fixed_performance_safe_to_test': (fixed_perf_enabled is not None and thermal_status in SAFE_THERMAL_STATUSES),
-        'hal_presence': hal_presence,
+        'fixed_performance_note': 'Read-only observation; Android FIXED_PERFORMANCE is for repeatable benchmarking, not daily max-speed use.',
+        'service_hints': service_hints,
         'game_mode_compatibility': game_compat,
         'note': 'Read-only MT8786 CPU/GPU firmware compatibility audit; zero device mutations performed.',
     }
 
 
-# ---------------------------------------------------------------------------
-# Feature 1: Reversible Android 14 GPU Backbuffer Downscale & FPS Pacing
-# ---------------------------------------------------------------------------
+def preview_gpu_intervention(adb, package, downscale='0.8'):
+    """Read-only preview for Android 14 GPU backbuffer resolution downscaling (no FPS cap).
 
-def preview_gpu_intervention(adb, package, downscale='0.8', fps=None):
+    Refuses if a preexisting `performance`-mode override is already present.
+    """
     game_package(package)
     if downscale not in DOWNSCALES:
         raise ValueError('Select conservative GPU downscale factor: ' + ', '.join(DOWNSCALES))
-    if fps is not None and (type(fps) is not int or fps not in FPS_CAPS):
-        raise ValueError('Unsupported FPS cap')
     ident = adb.identity()
+    pin = pin_game_package(adb, package)
     st = game_status(adb, package)
     if 'performance' not in st['supported']:
         raise RuntimeError('Performance Game Mode unsupported for package on this firmware')
-    display_raw = optional(adb, 'dumpsys', 'display') or ''
-    rates = parse_refresh_rates(display_raw)
-    allowed_fps = valid_fps_caps(rates)
-    if fps is not None and fps not in allowed_fps:
-        raise RuntimeError(f'FPS cap {fps} does not evenly divide panel refresh rates {rates}')
     cfg = parse_game_config(adb.run('shell', 'dumpsys', 'game'), package)
+    if cfg['performance_downscale'] is not None or cfg['performance_fps'] is not None:
+        raise RuntimeError('Preexisting performance-mode override present; preserve existing configuration')
     if adb.identity() != ident:
         raise RuntimeError('Device changed')
     return {
         'device': ident,
         'package': package,
+        'pin': pin,
         'original_mode': st['current'],
         'supported_modes': st['supported'],
-        'existing_config': cfg,
-        'target': {'mode': 'performance', 'downscale': downscale, 'fps': fps},
-        'note': 'Android 14 Game Mode GPU backbuffer downscale intervention; restart target game after applying. Reversible via cmd game reset + mode restore.',
+        'original_performance_override': None,
+        'target': {'mode': 'performance', 'downscale': downscale},
+        'note': (
+            'Android 14 Game Mode GPU backbuffer downscale only (no FPS cap). '
+            'Restart target game after applying; actual GPU benefit depends on app/OEM support. '
+            'Reversible via mode-scoped cmd game reset --mode performance + mode restore.'
+        ),
     }
 
 
-def apply_gpu_intervention(adb, journal, package, downscale='0.8', fps=None):
+def apply_gpu_intervention(adb, journal, package, downscale='0.8'):
+    """Apply GPU backbuffer downscale with pre-write journal and positive readback verification."""
     with lock(journal):
         if journal.exists():
             raise RuntimeError('Existing GPU intervention journal; restore first')
-        info = preview_gpu_intervention(adb, package, downscale, fps)
+        info = preview_gpu_intervention(adb, package, downscale)
         ident = info['device']
+        pin = info['pin']
         payload = {
-            'schema': 'gpu-int-1',
+            'schema': 'gpu-int-2',
             'device': ident,
             'package': package,
+            'pin': pin,
             'original_mode': info['original_mode'],
+            'original_performance_override': None,
             'target': info['target'],
         }
         save(journal, payload)
-        if preview_gpu_intervention(adb, package, downscale, fps) != info:
+        if preview_gpu_intervention(adb, package, downscale) != info:
             raise RuntimeError('State changed; journal retained')
-        cmd = ['shell', 'cmd', 'game', 'set', '--mode', 'performance', '--downscale', downscale]
-        if fps is not None:
-            cmd += ['--fps', str(fps)]
-        cmd += ['--user', '0', package]
-        adb.run(*cmd)
-        if adb.identity() != ident:
-            raise RuntimeError('Device changed after game set; journal retained')
+        adb.run('shell', 'cmd', 'game', 'set', '--mode', 'performance', '--downscale', downscale, '--user', '0', package)
+        if adb.identity() != ident or pin_game_package(adb, package) != pin:
+            raise RuntimeError('Device or package identity changed after game set; journal retained')
         adb.run('shell', 'cmd', 'game', 'mode', '--user', '0', 'performance', package)
         after_mode = game_status(adb, package)['current']
         after_cfg = parse_game_config(adb.run('shell', 'dumpsys', 'game'), package)
-        if adb.identity() != ident or after_mode != 'performance':
+        if adb.identity() != ident or pin_game_package(adb, package) != pin:
+            raise RuntimeError('Device or package identity changed during readback; journal retained')
+        if after_mode != 'performance':
             raise RuntimeError('Game mode readback failed; journal retained')
-        if after_cfg['downscale'] is not None and float(after_cfg['downscale']) != float(downscale):
-            raise RuntimeError('GPU downscale readback mismatch; journal retained')
-        if fps is not None and after_cfg['fps'] is not None and after_cfg['fps'] != fps:
-            raise RuntimeError('FPS cap readback mismatch; journal retained')
+        # Require positive non-None downscale readback matching exact target, and no unexpected FPS cap.
+        if after_cfg['performance_downscale'] is None or float(after_cfg['performance_downscale']) != float(downscale):
+            raise RuntimeError('Positive GPU downscale readback missing or mismatched; journal retained')
+        if after_cfg['performance_fps'] is not None:
+            raise RuntimeError('Unexpected FPS override observed during readback; journal retained')
         return {
             'changed': True,
             'package': package,
@@ -281,99 +350,54 @@ def apply_gpu_intervention(adb, journal, package, downscale='0.8', fps=None):
 
 
 def restore_gpu_intervention(adb, journal):
+    """Mode-scoped rollback verifying package pin, external edits, and clean post-reset state."""
     with lock(journal):
         d = json.loads(journal.read_text(encoding='utf-8'))
         if (
             not isinstance(d, dict)
-            or set(d) != {'schema', 'device', 'package', 'original_mode', 'target'}
-            or d['schema'] != 'gpu-int-1'
+            or set(d) != {'schema', 'device', 'package', 'pin', 'original_mode', 'original_performance_override', 'target'}
+            or d['schema'] != 'gpu-int-2'
             or d['device'] != adb.identity()
+            or d['original_performance_override'] is not None
         ):
             raise RuntimeError('Invalid or mismatched GPU intervention journal')
         p = game_package(d['package'])
         orig = d['original_mode']
-        if orig not in MODES:
-            raise ValueError('Invalid original game mode')
+        target = d['target']
+        if orig not in MODES or not isinstance(target, dict) or target.get('mode') != 'performance' or target.get('downscale') not in DOWNSCALES:
+            raise ValueError('Invalid journal target or original mode')
+        if pin_game_package(adb, p) != d['pin']:
+            raise RuntimeError('Package identity changed; journal retained')
         st = game_status(adb, p)
         if st['current'] not in (orig, 'performance') or orig not in st['supported']:
             raise RuntimeError('External game mode change or original unavailable; journal retained')
-        if adb.identity() != d['device']:
-            raise RuntimeError('Device changed; journal retained')
-        adb.run('shell', 'cmd', 'game', 'reset', '--user', '0', p)
-        if adb.identity() != d['device']:
-            raise RuntimeError('Device changed after game reset; journal retained')
+        cfg = parse_game_config(adb.run('shell', 'dumpsys', 'game'), p)
+        if cfg['performance_fps'] is not None:
+            raise RuntimeError('External FPS override detected; journal retained')
+        if cfg['performance_downscale'] is not None and float(cfg['performance_downscale']) != float(target['downscale']):
+            raise RuntimeError('External GPU downscale edit detected; journal retained')
+        if adb.identity() != d['device'] or pin_game_package(adb, p) != d['pin']:
+            raise RuntimeError('Device or package changed; journal retained')
+        if cfg['performance_downscale'] is not None:
+            adb.run('shell', 'cmd', 'game', 'reset', '--mode', 'performance', '--user', '0', p)
+        if adb.identity() != d['device'] or pin_game_package(adb, p) != d['pin']:
+            raise RuntimeError('Device or package changed after scoped reset; journal retained')
         if game_status(adb, p)['current'] != orig:
             adb.run('shell', 'cmd', 'game', 'mode', '--user', '0', orig, p)
-        if adb.identity() != d['device'] or game_status(adb, p)['current'] != orig:
+        final_mode = game_status(adb, p)['current']
+        final_cfg = parse_game_config(adb.run('shell', 'dumpsys', 'game'), p)
+        if (
+            adb.identity() != d['device']
+            or pin_game_package(adb, p) != d['pin']
+            or final_mode != orig
+            or final_cfg['performance_downscale'] is not None
+            or final_cfg['performance_fps'] is not None
+        ):
             raise RuntimeError('GPU intervention restore verification failed; journal retained')
         return {'restored': True, 'package': p, 'mode': orig, 'archive': archive(journal)}
 
 
-# ---------------------------------------------------------------------------
-# Feature 2: Thermal-Gated PowerHAL Fixed-Performance Mode Toggle
-# ---------------------------------------------------------------------------
-
-def preview_fixed_perf(adb):
-    ident = adb.identity()
-    thermal = parse_thermal_status(adb.run('shell', 'dumpsys', 'thermalservice'))
-    enabled = parse_fixed_perf_state(adb.run('shell', 'dumpsys', 'power'))
-    if adb.identity() != ident:
-        raise RuntimeError('Device changed')
-    return {
-        'device': ident,
-        'thermal_status': thermal,
-        'thermal_safe': thermal in SAFE_THERMAL_STATUSES,
-        'original_fixed_perf': enabled,
-        'note': 'Android 14 PowerManager FIXED_PERFORMANCE mode (backed by MTK Power HAL); preserves all thermal protection daemons and resets on reboot.',
-    }
-
-
-def apply_fixed_perf(adb, journal):
-    with lock(journal):
-        if journal.exists():
-            raise RuntimeError('Existing fixed-performance journal; restore first')
-        info = preview_fixed_perf(adb)
-        if not info['thermal_safe']:
-            raise RuntimeError(f'Thermal status {info["thermal_status"]} too high; refusing fixed-performance mode')
-        if info['original_fixed_perf']:
-            return {'changed': False, 'fixed_perf': True}
-        ident = info['device']
-        save(journal, {'schema': 'fixed-perf-1', 'device': ident, 'original': False})
-        if preview_fixed_perf(adb) != info:
-            raise RuntimeError('Power/thermal state changed; journal retained')
-        adb.run('shell', 'cmd', 'power', 'set-fixed-performance-mode-enabled', 'true')
-        if adb.identity() != ident or not parse_fixed_perf_state(adb.run('shell', 'dumpsys', 'power')):
-            raise RuntimeError('Fixed-performance mode unsupported or readback failed; journal retained')
-        return {
-            'changed': True,
-            'fixed_perf': True,
-            'thermal_status': info['thermal_status'],
-            'note': 'Fixed-performance mode enabled with thermal protection intact; restore when finished.',
-        }
-
-
-def restore_fixed_perf(adb, journal):
-    with lock(journal):
-        d = json.loads(journal.read_text(encoding='utf-8'))
-        if (
-            not isinstance(d, dict)
-            or set(d) != {'schema', 'device', 'original'}
-            or d['schema'] != 'fixed-perf-1'
-            or d['device'] != adb.identity()
-            or d['original'] is not False
-        ):
-            raise RuntimeError('Invalid or mismatched fixed-performance journal')
-        now = parse_fixed_perf_state(adb.run('shell', 'dumpsys', 'power'))
-        if now:
-            if adb.identity() != d['device']:
-                raise RuntimeError('Device changed; journal retained')
-            adb.run('shell', 'cmd', 'power', 'set-fixed-performance-mode-enabled', 'false')
-        if adb.identity() != d['device'] or parse_fixed_perf_state(adb.run('shell', 'dumpsys', 'power')):
-            raise RuntimeError('Fixed-performance restore verification failed; journal retained')
-        return {'restored': True, 'fixed_perf': False, 'archive': archive(journal)}
-
-
-def gpu_operation(adb, folder, action, package=None, downscale='0.8', fps=None):
+def gpu_operation(adb, folder, action, package=None, downscale='0.8'):
     if action not in ('apply', 'restore'):
         raise ValueError('Unknown GPU intervention action')
     folder = Path(folder)
@@ -382,57 +406,29 @@ def gpu_operation(adb, folder, action, package=None, downscale='0.8', fps=None):
     with lock(folder / 'TCL-gui-operation.json'):
         if (folder / 'TCL-game-restore.json').exists():
             raise RuntimeError('Restore separate Game Mode profile before GPU intervention changes')
-        return restore_gpu_intervention(adb, j) if action == 'restore' else apply_gpu_intervention(adb, j, package, downscale, fps)
-
-
-def fixed_perf_operation(adb, folder, action):
-    if action not in ('apply', 'restore'):
-        raise ValueError('Unknown fixed-performance action')
-    folder = Path(folder)
-    folder.mkdir(exist_ok=True)
-    j = folder / 'TCL-fixed-perf-restore.json'
-    with lock(folder / 'TCL-gui-operation.json'):
-        return restore_fixed_perf(adb, j) if action == 'restore' else apply_fixed_perf(adb, j)
+        return restore_gpu_intervention(adb, j) if action == 'restore' else apply_gpu_intervention(adb, j, package, downscale)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        'action',
-        choices=(
-            'probe',
-            'gpu-preview',
-            'gpu-apply',
-            'gpu-restore',
-            'fixed-perf-preview',
-            'fixed-perf-apply',
-            'fixed-perf-restore',
-        ),
-    )
+    p.add_argument('action', choices=('probe', 'gpu-preview', 'gpu-apply', 'gpu-restore'))
     p.add_argument('--adb', default='adb.exe')
     p.add_argument('--package', choices=GAMES, default=GAMES[0])
     p.add_argument('--downscale', choices=DOWNSCALES, default='0.8')
-    p.add_argument('--fps', type=int, choices=FPS_CAPS)
     p.add_argument('--confirm', action='store_true')
     a = p.parse_args()
-    if a.action in ('gpu-apply', 'gpu-restore', 'fixed-perf-apply', 'fixed-perf-restore') and not a.confirm:
+    if a.action in ('gpu-apply', 'gpu-restore') and not a.confirm:
         p.error('Explicit --confirm required')
     adb = ADB(a.adb)
     folder = Path.home() / '.custom-tcl'
     if a.action == 'probe':
         res = probe_mt8786(adb)
     elif a.action == 'gpu-preview':
-        res = preview_gpu_intervention(adb, a.package, a.downscale, a.fps)
+        res = preview_gpu_intervention(adb, a.package, a.downscale)
     elif a.action == 'gpu-apply':
-        res = gpu_operation(adb, folder, 'apply', a.package, a.downscale, a.fps)
-    elif a.action == 'gpu-restore':
-        res = gpu_operation(adb, folder, 'restore')
-    elif a.action == 'fixed-perf-preview':
-        res = preview_fixed_perf(adb)
-    elif a.action == 'fixed-perf-apply':
-        res = fixed_perf_operation(adb, folder, 'apply')
+        res = gpu_operation(adb, folder, 'apply', a.package, a.downscale)
     else:
-        res = fixed_perf_operation(adb, folder, 'restore')
+        res = gpu_operation(adb, folder, 'restore')
     print(json.dumps(res, indent=2))
 
 
