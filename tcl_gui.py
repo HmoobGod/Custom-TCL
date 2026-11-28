@@ -12,6 +12,9 @@ from tcl_benchmark import collect, compare, load, save_report
 from tcl_profiles import GAMES, MODES, ART_TARGETS, game_status, apply_game, restore_game, art_plan, vendor_runtime
 from tcl_frames import capture as frame_capture
 from tcl_ui import apply as apply_ui, restore as restore_ui
+from tcl_gba_workbench import Trial, SealedTrial, clone_config, OPTIONS
+from tcl_gba_bench import compare as gba_compare
+from tcl_vendor_evidence import collect as vendor_evidence
 from tcl_system import apply as apply_packages, restore as restore_packages
 
 
@@ -49,6 +52,7 @@ class App:
         self.button(row,'Game status',self.game_status);self.button(row,'Apply mode',lambda:self.mutate('game'));self.button(row,'Restore mode',lambda:self.mutate('game',True));self.button(row,'UI frames',self.frames)
         row=ttk.Frame(opt);row.pack(fill='x',pady=4);ttk.Combobox(row,textvariable=self.package,values=sorted(APPROVED),state='readonly',width=39).pack(side='left');self.button(row,'Disable approved',lambda:self.mutate('packages'));self.button(row,'Restore packages',lambda:self.mutate('packages',True));self.button(row,'0.5x UI',lambda:self.mutate('ui'));self.button(row,'Restore UI',lambda:self.mutate('ui',True))
         row=ttk.Frame(opt);row.pack(fill='x');ttk.Combobox(row,textvariable=self.art,values=ART_TARGETS,state='readonly',width=27).pack(side='left');self.button(row,'ART plan only',self.art_plan);ttk.Combobox(row,textvariable=self.vendor_pkg,values=OBSERVE,state='readonly',width=25).pack(side='left');self.button(row,'Vendor runtime',self.vendor_runtime)
+        row=ttk.Frame(opt);row.pack(fill='x',pady=4);self.button(row,'GBA counter trial',self.gba_trial);self.button(row,'Compare GBA trials',self.gba_compare);self.button(row,'Export config experiment',self.config_experiment);self.button(row,'Vendor evidence',lambda:self.run_device(vendor_evidence))
         ttk.Label(frame,text='Preserve legacy journals. Do not run concurrent CLI mutation sessions.').pack(anchor='w')
         output=ttk.Frame(frame); output.pack(fill='both',expand=True,pady=8); self.text=tk.Text(output,wrap='none',font=('Consolas',10),state='disabled'); self.text.pack(side='left',fill='both',expand=True); scroll=ttk.Scrollbar(output,orient='vertical',command=self.text.yview); scroll.pack(side='right',fill='y'); self.text.configure(yscrollcommand=scroll.set); horiz=ttk.Scrollbar(frame,orient='horizontal',command=self.text.xview); horiz.pack(fill='x'); self.text.configure(xscrollcommand=horiz.set)
         ttk.Label(frame,textvariable=self.status).pack(anchor='w'); root.protocol('WM_DELETE_WINDOW',self.close); root.after(100,self.poll)
@@ -70,6 +74,49 @@ class App:
         p=self.vendor_pkg.get(); self.run_device(lambda a:vendor_runtime(a,p))
     def frames(self):
         p=self.game.get(); self.run_device(lambda a:frame_capture(a,p,10))
+    def gba_trial(self):
+        from tkinter import simpledialog
+        if self.busy:return
+        p=self.game.get(); path=self.adb.get().strip()
+        vals=[]
+        for label in ('Counter source / ROM hash','Workload','Fixed emulator version and settings','Profile (one intended change)','Mode: normal or fast_forward'):
+            v=simpledialog.askstring('GBA trial',label,parent=self.root)
+            if v is None:return
+            vals.append(v)
+        if not messagebox.askokcancel('GBA trial','Open the original counter ROM on the tablet. After context capture, record the start/end counter and external stopwatch time without pausing or changing settings. No tablet writes.'):return
+        self.start(lambda:Trial(self.adb_factory(path),p,*vals))
+    def gba_finish(self,trial):
+        from tkinter import simpledialog
+        if not messagebox.askokcancel('Start observation','Context captured. Perform the timed observation now, then click OK immediately after it ends.'):return
+        self.start(trial.seal)
+    def gba_record(self, sealed):
+        from tkinter import simpledialog
+        trial=sealed.trial
+        vals=[]
+        for label in ('Start eight-digit hexadecimal counter','End eight-digit hexadecimal counter','Elapsed wall seconds (>=10)','Conservative timing uncertainty (seconds)'):
+            v=simpledialog.askstring('Observation',label,parent=self.root)
+            if v is None:return
+            vals.append(v)
+        try:wall,u=float(vals[2]),float(vals[3])
+        except ValueError:messagebox.showerror('Invalid interval','Enter numeric wall time and uncertainty');return
+        self.start(lambda:trial.finish(vals[0].strip(),vals[1].strip(),wall,u))
+    def gba_compare(self):
+        groups=[]
+        for label in ('Normal calibration','Fast-forward baseline','Fast-forward candidate'):
+            paths=filedialog.askopenfilenames(title=label+' (3–20 trials)',filetypes=[('JSON','*.json')])
+            if not paths:return
+            groups.append(paths)
+        self.start(lambda:gba_compare(*[[json.loads(Path(p).read_text(encoding='utf-8')) for p in paths] for paths in groups]))
+    def config_experiment(self):
+        from tkinter import simpledialog
+        a=filedialog.askopenfilename(title='Original local RetroArch config')
+        if not a:return
+        key=simpledialog.askstring('Config experiment','One key: '+', '.join(OPTIONS),parent=self.root)
+        if key is None:return
+        value=simpledialog.askstring('Config experiment','Candidate value: true or false',parent=self.root)
+        if value is None:return
+        b=filedialog.asksaveasfilename(title='New private copy (never overwrite)',defaultextension='.cfg')
+        if b:self.start(lambda:clone_config(a,b,key,value))
     def mutate(self,kind,restore=False):
         if self.busy:return
         p=self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'animations'
@@ -122,6 +169,10 @@ class App:
             except queue.Empty:break
             if kind=='progress':self.status.set(value); continue
             self.busy=False; self.set_buttons('normal'); self.status.set('Complete' if kind=='result' else 'Failed — inspect recovery journal if applying/restoring')
+            if kind=='result' and isinstance(value,Trial):
+                self.gba_finish(value);continue
+            if kind=='result' and isinstance(value,SealedTrial):
+                self.gba_record(value);continue
             if kind=='result':self.last=value
             self.text.configure(state='normal'); self.text.delete('1.0','end'); self.text.insert('1.0',json.dumps(value,indent=2) if kind=='result' else value); self.text.configure(state='disabled')
         self.root.after(100,self.poll)
