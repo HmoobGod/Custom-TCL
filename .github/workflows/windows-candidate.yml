@@ -1,0 +1,32 @@
+name: Windows candidate build
+on:
+  workflow_dispatch:
+  push:
+    branches: ['chatgpt/r5-gba-windows', 'chatgpt/r6-tablet-first', 'chatgpt/r7-oem-trials', 'chatgpt/r8-removal-first']
+  pull_request:
+    branches: ['main']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test candidate (native ARM and display tests may skip if tools absent)
+        run: python -m unittest -v
+      - name: Install Windows packager
+        run: python -m pip install PyInstaller==6.11.1
+      - name: Build standalone EXE
+        run: python build_windows.py build-candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Custom-TCL-Windows-candidate
+          path: |
+            build-candidate/dist/Custom-TCL.exe
+            build-candidate/SHA256.txt
+          if-no-files-found: error
+          retention-days: 7
