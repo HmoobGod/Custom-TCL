@@ -9,6 +9,10 @@ from tcl_ui import ADB, preview
 from tcl_system import APPROVED, OBSERVE, package_state, sample
 from tcl_gemini_diag import run_full_diagnostics, default_adb_runner
 from tcl_benchmark import collect, compare, load, save_report
+from tcl_profiles import GAMES, MODES, ART_TARGETS, game_status, apply_game, restore_game, art_plan, vendor_runtime
+from tcl_frames import capture as frame_capture
+from tcl_ui import apply as apply_ui, restore as restore_ui
+from tcl_system import apply as apply_packages, restore as restore_packages
 
 
 def overview(adb):
@@ -26,11 +30,11 @@ def overview(adb):
 class App:
     def __init__(self, root, adb_factory=ADB):
         self.root=root; self.adb_factory=adb_factory; self.events=queue.Queue(); self.busy=False; self.last=None
-        self.adb=tk.StringVar(value=str(Path('adb.exe').resolve())); self.workload=tk.StringVar(value='Idle, screen on'); self.profile=tk.StringVar(value='Before'); self.count=tk.StringVar(value='5'); self.seconds=tk.StringVar(value='5'); self.status=tk.StringVar(value='Ready — no tablet writes')
-        root.title('Custom-TCL | Performance Workbench'); root.geometry('920x680'); root.minsize(690,500)
+        self.adb=tk.StringVar(value=str(Path('adb.exe').resolve())); self.workload=tk.StringVar(value='Idle, screen on'); self.profile=tk.StringVar(value='Before'); self.count=tk.StringVar(value='5'); self.seconds=tk.StringVar(value='5'); self.status=tk.StringVar(value='Ready — changes require confirmation'); self.game=tk.StringVar(value=GAMES[0]); self.mode=tk.StringVar(value='performance'); self.art=tk.StringVar(value=ART_TARGETS[0]); self.vendor_pkg=tk.StringVar(value=OBSERVE[0]); self.package=tk.StringVar(value=sorted(APPROVED)[0])
+        root.title('Custom-TCL | Performance Workbench'); root.geometry('1050x800'); root.minsize(690,500)
         frame=ttk.Frame(root,padding=16); frame.pack(fill='both',expand=True)
         ttk.Label(frame,text='Custom-TCL Performance Workbench',font=('Segoe UI',18,'bold')).pack(anchor='w')
-        ttk.Label(frame,text='8188X / 8REI • read-only diagnostics and matched-workload benchmarks').pack(anchor='w',pady=(0,12))
+        ttk.Label(frame,text='8188X / 8REI • diagnostics, benchmarks and opt-in profiles').pack(anchor='w',pady=(0,12))
         row=ttk.Frame(frame); row.pack(fill='x'); ttk.Label(row,text='ADB executable').pack(side='left'); ttk.Entry(row,textvariable=self.adb).pack(side='left',fill='x',expand=True,padx=8); ttk.Button(row,text='Browse',command=self.browse).pack(side='left')
         bar=ttk.Frame(frame); bar.pack(fill='x',pady=10); self.buttons=[]
         self.button(bar,'Detect / preview',lambda:self.run_device(overview)); self.button(bar,'Performance sample',lambda:self.run_device(lambda a:sample(a,5))); self.button(bar,'ART / vendor / GPU',lambda:self.run_device(self.vendor))
@@ -40,7 +44,12 @@ class App:
         actions=ttk.Frame(controls); actions.grid(row=2,column=0,columnspan=4,sticky='w',pady=8)
         self.button(actions,'Capture benchmark',self.capture); self.button(actions,'Compare two reports',self.compare_files); self.button(actions,'Save last result',self.save_last)
         ttk.Label(frame,text='Reports may contain device/app information. Save privately; do not upload to public GitHub.').pack(anchor='w',pady=(8,0))
-        ttk.Label(frame,text='Existing Apply/Restore CLI and legacy journals remain unchanged.').pack(anchor='w')
+        opt=ttk.LabelFrame(frame,text='Experimental profiles — explicit confirmation; review before hardware use',padding=6);opt.pack(fill='x',pady=4)
+        row=ttk.Frame(opt);row.pack(fill='x');ttk.Combobox(row,textvariable=self.game,values=GAMES,state='readonly',width=30).pack(side='left');ttk.Combobox(row,textvariable=self.mode,values=MODES,state='readonly',width=13).pack(side='left',padx=4)
+        self.button(row,'Game status',self.game_status);self.button(row,'Apply mode',lambda:self.mutate('game'));self.button(row,'Restore mode',lambda:self.mutate('game',True));self.button(row,'UI frames',self.frames)
+        row=ttk.Frame(opt);row.pack(fill='x',pady=4);ttk.Combobox(row,textvariable=self.package,values=sorted(APPROVED),state='readonly',width=39).pack(side='left');self.button(row,'Disable approved',lambda:self.mutate('packages'));self.button(row,'Restore packages',lambda:self.mutate('packages',True));self.button(row,'0.5x UI',lambda:self.mutate('ui'));self.button(row,'Restore UI',lambda:self.mutate('ui',True))
+        row=ttk.Frame(opt);row.pack(fill='x');ttk.Combobox(row,textvariable=self.art,values=ART_TARGETS,state='readonly',width=27).pack(side='left');self.button(row,'ART plan only',self.art_plan);ttk.Combobox(row,textvariable=self.vendor_pkg,values=OBSERVE,state='readonly',width=25).pack(side='left');self.button(row,'Vendor runtime',self.vendor_runtime)
+        ttk.Label(frame,text='Preserve legacy journals. Do not run concurrent CLI mutation sessions.').pack(anchor='w')
         output=ttk.Frame(frame); output.pack(fill='both',expand=True,pady=8); self.text=tk.Text(output,wrap='none',font=('Consolas',10),state='disabled'); self.text.pack(side='left',fill='both',expand=True); scroll=ttk.Scrollbar(output,orient='vertical',command=self.text.yview); scroll.pack(side='right',fill='y'); self.text.configure(yscrollcommand=scroll.set); horiz=ttk.Scrollbar(frame,orient='horizontal',command=self.text.xview); horiz.pack(fill='x'); self.text.configure(xscrollcommand=horiz.set)
         ttk.Label(frame,textvariable=self.status).pack(anchor='w'); root.protocol('WM_DELETE_WINDOW',self.close); root.after(100,self.poll)
 
@@ -53,6 +62,33 @@ class App:
         # Existing collector gets an explicitly pinned runner; never call its CLI.
         a.identity()
         return run_full_diagnostics(lambda args:default_adb_runner(args,adb_path=a.path,serial=a.serial))
+    def game_status(self):
+        p=self.game.get(); self.run_device(lambda a:game_status(a,p))
+    def art_plan(self):
+        p=self.art.get(); self.run_device(lambda a:art_plan(a,p))
+    def vendor_runtime(self):
+        p=self.vendor_pkg.get(); self.run_device(lambda a:vendor_runtime(a,p))
+    def frames(self):
+        p=self.game.get(); self.run_device(lambda a:frame_capture(a,p,10))
+    def mutate(self,kind,restore=False):
+        if self.busy:return
+        p=self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'animations'
+        mode=self.mode.get()
+        action='Restore recorded '+kind if restore else 'Apply '+kind+' '+p+(' '+mode if kind=='game' else '')
+        if not messagebox.askyesno('Explicit device authorization',action+'? Experimental, not yet physically validated. This changes tablet settings; keep recovery journal.'):return
+        # Fixed private directory per installation. Existing CLI journals are not migrated.
+        folder=Path.home()/'.custom-tcl';folder.mkdir(exist_ok=True)
+        j=folder/('TCL-'+kind+'-restore.json')
+        def work(a):
+            from tcl_ui import lock
+            with lock(folder/'TCL-gui-operation.json'):
+                if kind=='game':return restore_game(a,j) if restore else apply_game(a,j,p,mode)
+                if kind=='packages':
+                    if restore: restore_packages(a,j); return {'restored':True}
+                    return {'changed':apply_packages(a,j,[p])}
+                if restore: restore_ui(a,j); return {'restored':True}
+                return {'changed':apply_ui(a,j)}
+        self.run_device(work)
     def run_device(self,fn):
         path=self.adb.get().strip(); self.start(lambda:fn(self.adb_factory(path)))
     def capture(self):
@@ -85,12 +121,13 @@ class App:
             try:kind,value=self.events.get_nowait()
             except queue.Empty:break
             if kind=='progress':self.status.set(value); continue
-            self.busy=False; self.set_buttons('normal'); self.status.set('Complete' if kind=='result' else 'Failed — no device changes')
+            self.busy=False; self.set_buttons('normal'); self.status.set('Complete' if kind=='result' else 'Failed — inspect recovery journal if applying/restoring')
             if kind=='result':self.last=value
             self.text.configure(state='normal'); self.text.delete('1.0','end'); self.text.insert('1.0',json.dumps(value,indent=2) if kind=='result' else value); self.text.configure(state='disabled')
         self.root.after(100,self.poll)
     def close(self):
-        if not self.busy or messagebox.askyesno('Close','A read-only capture is running. Close and discard it?'):self.root.destroy()
+        if self.busy: messagebox.showinfo('Working','Wait for current operation to finish before closing.')
+        else:self.root.destroy()
 
 if __name__=='__main__':
     root=tk.Tk(); App(root); root.mainloop()
