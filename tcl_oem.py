@@ -68,6 +68,52 @@ def identity(adb, package):
             raise RuntimeError('Optional app hidden/suspended state unknown or changed')
     return {'uid':matches[0],'version':versions[0],'path':paths[0]},int(state[0])
 
+def check_policy(policy, package):
+    """Narrow compatibility fix for the observed optional Photos trial.
+
+    AOSP PersonalAppsSuspensionHelper dumps *eligible* suspension targets,
+    not an active restriction. Do not ignore mentions anywhere else.
+    """
+    if not re.search(r'Device Policy Manager|DevicePolicyManager',policy,re.I) or re.search(r'permission denial|permission denied|error:',policy,re.I):
+        raise RuntimeError('Device policy evidence unavailable')
+    if package not in policy:
+        return  # Existing conservative package-reference check, unchanged.
+    if package not in DISABLE_ONLY:
+        raise RuntimeError('Package involved in device policy')
+    lines=policy.lstrip('\ufeff').splitlines()
+    lines=[line.rstrip() for line in lines if line.strip()]
+    def refuse():
+        raise RuntimeError('Package involved in device policy or unmanaged state not established')
+    if not lines or lines[0]!='Current Device Policy Manager state:': refuse()
+    admins=[i for i,line in enumerate(lines) if 'Enabled Device Admins' in line]
+    empty_admin=['  Enabled Device Admins (User 0, provisioningState: 0):',
+                 '    mPasswordOwner=-1','    mPasswordTokenHandle=0',
+                 '    mAppsSuspended=false','    mUserSetupComplete=true',
+                 '    mAffiliationIds={}','    mNewUserDisclaimer=null']
+    if len(admins)!=1 or lines[admins[0]:admins[0]+len(empty_admin)]!=empty_admin: refuse()
+    end=admins[0]+len(empty_admin)
+    if end>=len(lines) or not re.fullmatch(r'  [^ ].*:',lines[end]): refuse()
+    for label,expected in [('Device Owner Type:', '    Device Owner Type: -1'),('Has PO:', '    Has PO:')]:
+        if [line for line in lines if label in line]!=[expected]: refuse()
+    if any(re.search(r'\b(?:device owner|profile owner|active admin|enabled device admins)\b',line,re.I)
+           and line not in (empty_admin[0],'    Device Owner Type: -1') for line in lines): refuse()
+    helpers=[i for i,line in enumerate(lines) if line=='  PersonalAppsSuspensionHelper']
+    headers=[i for i,line in enumerate(lines) if 'Packages subject to suspension:' in line]
+    if len(helpers)!=1 or len(headers)!=1: refuse()
+    start=headers[0]; helper=helpers[0]
+    if start<=helper or any(not line.startswith('    ') for line in lines[helper+1:start]): refuse()
+    m=re.fullmatch(r'    Packages subject to suspension: ([1-9][0-9]{0,3}) apps?',lines[start])
+    if not m: refuse()
+    count=int(m[1]); stop=start+1+count
+    if stop>=len(lines) or not re.fullmatch(r'  [^ ].*',lines[stop]): refuse()
+    packages=[]
+    for n,line in enumerate(lines[start+1:stop]):
+        match=re.fullmatch(r'      '+str(n)+r': ([A-Za-z0-9_.]+)',line)
+        if not match: refuse()
+        packages.append(match[1])
+    if len(set(packages))!=count or package not in packages: refuse()
+    if any(package in line for line in lines[:start]+lines[stop:]): refuse()
+
 def preview(adb,package):
     ident=adb.identity(); pin,state=identity(adb,package)
     if adb.run('shell','settings','get','global','device_provisioned')!='1' or adb.run('shell','settings','get','secure','user_setup_complete')!='1': raise RuntimeError('Device setup not complete')
@@ -75,7 +121,7 @@ def preview(adb,package):
     raw=adb.run('shell','dumpsys','activity','services',package)
     if not re.fullmatch(r'ACTIVITY MANAGER SERVICES \(dumpsys activity services\)\s*\(nothing\)\s*',raw.strip()): raise RuntimeError('Active services or unknown service output')
     policy=adb.run('shell','dumpsys','device_policy')
-    if not re.search(r'Device Policy Manager|DevicePolicyManager',policy,re.I) or re.search(r'permission denial|permission denied|error:',policy,re.I) or package in policy: raise RuntimeError('Device policy evidence unavailable or package involved')
+    check_policy(policy,package)
     if adb.identity()!=ident: raise RuntimeError('Device changed')
     return {'device':ident,'package':package,'pin':pin,'original':state,'warning':DISABLE_CANDIDATES[package]+' Live checks are partial, not proof of safety.'}
 
