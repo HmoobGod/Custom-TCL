@@ -136,8 +136,10 @@ def set_state(adb,p,state):
     adb.run('shell','pm',{0:'default-state',1:'enable',3:'disable-user'}[state],'--user','0',p)
 
 def read_ledger(adb,journal):
-    d=json.loads(journal.read_text(encoding='utf-8'))
-    if not isinstance(d,dict) or d.get('device')!=adb.identity(): raise RuntimeError('Invalid journal/device')
+    return parse_ledger(json.loads(journal.read_text(encoding='utf-8')), adb.identity())
+
+def parse_ledger(d,device):
+    if not isinstance(d,dict) or d.get('device')!=device: raise RuntimeError('Invalid journal/device')
     if d.get('schema')=='oem-1' and set(d)=={'schema','device','package','pin','original'}:
         check_package(d['package'])
         rows={d['package']:{'pin':d['pin'],'original':d['original']}}

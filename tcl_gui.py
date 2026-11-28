@@ -19,6 +19,7 @@ from tcl_system import apply as apply_packages, restore as restore_packages
 from tcl_remove import RECOMMENDED, ADVANCED, catalog as removal_catalog, preview as removal_preview, operation as removal_operation
 from tcl_oem import DISABLE_CANDIDATES as CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
 from tcl_background import TARGETS as BACKGROUND_TARGETS, preview as background_preview, apply as background_apply, restore as background_restore
+from tcl_ota import ReadOnlyOTA, capture as ota_capture
 from tcl_mtk_perf import DOWNSCALES, probe_mt8786, preview_gpu_intervention, gpu_operation
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
@@ -44,10 +45,11 @@ class App:
         root.title('Custom-TCL | Performance Workbench'); root.geometry('1050x860'); root.minsize(690,500)
         frame=ttk.Frame(root,padding=16); frame.pack(fill='both',expand=True)
         ttk.Label(frame,text='Custom-TCL Performance Workbench',font=('Segoe UI',18,'bold')).pack(anchor='w')
-        ttk.Label(frame,text='8188X / 8REI • diagnostics, benchmarks and opt-in profiles').pack(anchor='w',pady=(0,12))
+        ttk.Label(frame,text='8188X • 8REI profiles / 8REM read-only OTA review').pack(anchor='w',pady=(0,12))
         row=ttk.Frame(frame); row.pack(fill='x'); ttk.Label(row,text='ADB executable').pack(side='left'); ttk.Entry(row,textvariable=self.adb).pack(side='left',fill='x',expand=True,padx=8); ttk.Button(row,text='Browse',command=self.browse).pack(side='left')
         bar=ttk.Frame(frame); bar.pack(fill='x',pady=10); self.buttons=[]
         self.button(bar,'Detect / preview',lambda:self.run_device(overview)); self.button(bar,'Performance sample',lambda:self.run_device(lambda a:sample(a,5))); self.button(bar,'ART / vendor / GPU',lambda:self.run_device(self.vendor)); self.button(bar,'MT8786 probe',lambda:self.run_device(probe_mt8786))
+        ota=ttk.Frame(frame);ota.pack(fill='x');self.button(ota,'8REM compatibility / recovery check',self.ota_check)
         quick=ttk.LabelFrame(frame,text='Tablet optimization — preview first',padding=6);quick.pack(fill='x',pady=4)
         self.button(quick,'Quick preview',lambda:self.run_device(quick_preview));self.button(quick,'Quick optimize',lambda:self.mutate('quick'));self.button(quick,'Undo quick',lambda:self.mutate('quick',True));self.button(quick,'NPS eligibility',lambda:self.run_device(nps_probe));self.button(quick,'Restrict NPS',lambda:self.mutate('nps'));self.button(quick,'Restore NPS',lambda:self.mutate('nps',True))
         removal=ttk.LabelFrame(frame,text='Remove unwanted factory apps — user 0, retain data',padding=6);removal.pack(fill='x',pady=4)
@@ -82,6 +84,9 @@ class App:
     def browse(self):
         f=filedialog.askopenfilename(title='Select adb.exe');
         if f:self.adb.set(f)
+    def ota_check(self):
+        path=self.adb.get().strip();game=self.game.get();art=self.art.get()
+        self.start(lambda:ota_capture(ReadOnlyOTA(path),Path.home()/'.custom-tcl',game,art))
     def vendor(self,a):
         # Existing collector gets an explicitly pinned runner; never call its CLI.
         a.identity()
