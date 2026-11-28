@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*restore*.json*
+*restore*.lock/
+*report*.txt
+TCL_Report.txt
+*.zip
+TCL-*.json*
+TCL-*.lock/
+*.restored
+*.json.lock/
+private/
