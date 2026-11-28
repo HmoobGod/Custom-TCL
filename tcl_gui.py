@@ -16,6 +16,7 @@ from tcl_gba_workbench import Trial, SealedTrial, clone_config, OPTIONS
 from tcl_gba_bench import compare as gba_compare
 from tcl_vendor_evidence import collect as vendor_evidence
 from tcl_system import apply as apply_packages, restore as restore_packages
+from tcl_remove import RECOMMENDED, ADVANCED, catalog as removal_catalog, preview as removal_preview, operation as removal_operation
 from tcl_oem import CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
@@ -37,6 +38,7 @@ class App:
         self.root=root; self.adb_factory=adb_factory; self.events=queue.Queue(); self.busy=False; self.last=None
         self.adb=tk.StringVar(value=str(Path('adb.exe').resolve())); self.workload=tk.StringVar(value='Idle, screen on'); self.profile=tk.StringVar(value='Before'); self.count=tk.StringVar(value='5'); self.seconds=tk.StringVar(value='5'); self.status=tk.StringVar(value='Ready — changes require confirmation'); self.game=tk.StringVar(value=GAMES[0]); self.mode=tk.StringVar(value='performance'); self.art=tk.StringVar(value=ART_TARGETS[0]); self.vendor_pkg=tk.StringVar(value=OBSERVE[0]); self.package=tk.StringVar(value=sorted(APPROVED)[0])
         self.oem=tk.StringVar(value=next(iter(CANDIDATES)))
+        self.removal=tk.StringVar(value=RECOMMENDED[0])
         root.title('Custom-TCL | Performance Workbench'); root.geometry('1050x800'); root.minsize(690,500)
         frame=ttk.Frame(root,padding=16); frame.pack(fill='both',expand=True)
         ttk.Label(frame,text='Custom-TCL Performance Workbench',font=('Segoe UI',18,'bold')).pack(anchor='w')
@@ -46,6 +48,11 @@ class App:
         self.button(bar,'Detect / preview',lambda:self.run_device(overview)); self.button(bar,'Performance sample',lambda:self.run_device(lambda a:sample(a,5))); self.button(bar,'ART / vendor / GPU',lambda:self.run_device(self.vendor))
         quick=ttk.LabelFrame(frame,text='Tablet optimization — preview first',padding=6);quick.pack(fill='x',pady=4)
         self.button(quick,'Quick preview',lambda:self.run_device(quick_preview));self.button(quick,'Quick optimize',lambda:self.mutate('quick'));self.button(quick,'Undo quick',lambda:self.mutate('quick',True));self.button(quick,'NPS eligibility',lambda:self.run_device(nps_probe));self.button(quick,'Restrict NPS',lambda:self.mutate('nps'));self.button(quick,'Restore NPS',lambda:self.mutate('nps',True))
+        removal=ttk.LabelFrame(frame,text='Remove unwanted factory apps — user 0, retain data',padding=6);removal.pack(fill='x',pady=4)
+        remove_row=ttk.Frame(removal);remove_row.pack(fill='x')
+        self.button(remove_row,'Removal list',lambda:self.run_device(removal_catalog));self.button(remove_row,'Remove recommended',lambda:self.remove_apps(True));self.button(remove_row,'Restore removed',lambda:self.remove_apps(restore=True))
+        remove_row=ttk.Frame(removal);remove_row.pack(fill='x',pady=3)
+        ttk.Combobox(remove_row,textvariable=self.removal,values=RECOMMENDED+ADVANCED,state='readonly',width=31).pack(side='left');self.button(remove_row,'Remove selected',self.remove_apps)
         oem=ttk.LabelFrame(frame,text='Manufacturer experiments — one package at a time',padding=6);oem.pack(fill='x',pady=4)
         ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore OEM',lambda:self.mutate('oem',True))
         controls=ttk.LabelFrame(frame,text='Benchmark — repeat identical workload before / after',padding=8); controls.pack(fill='x')
@@ -124,6 +131,13 @@ class App:
         if value is None:return
         b=filedialog.asksaveasfilename(title='New private copy (never overwrite)',defaultextension='.cfg')
         if b:self.start(lambda:clone_config(a,b,key,value))
+    def remove_apps(self,recommended=False,restore=False):
+        if self.busy:return
+        packages=RECOMMENDED if recommended else (self.removal.get(),)
+        advanced=not restore and any(p in ADVANCED for p in packages)
+        if advanced and not messagebox.askyesno('Advanced removal','Have you successfully disabled, tested normal device functionality, and restored this exact OEM package? Its dependencies are not certified safe.'):return
+        if not messagebox.askyesno('Removal authorization','Restore last removed batch?' if restore else 'Remove from Android user 0 with data retention (not firmware deletion):\n'+ '\n'.join(packages)+'\nReview eligibility first; install-existing is intended recovery, not a full backup. Proceed?'):return
+        self.run_device(lambda a:removal_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'remove',packages,advanced))
     def oem_check(self):
         p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
     def mutate(self,kind,restore=False):
@@ -140,6 +154,7 @@ class App:
         def work(a):
             from tcl_ui import lock
             with lock(folder/'TCL-gui-operation.json'):
+                if kind in ('quick','packages','oem','nps') and (folder/'TCL-remove-restore.json').exists():raise RuntimeError('Restore removal batch first')
                 if kind=='quick':
                     if any((folder/('TCL-'+k+'-restore.json')).exists() for k in ('ui','packages')): raise RuntimeError('Restore separate GUI UI/package profiles before quick optimize/undo')
                     return restore_quick(a,j) if restore else apply_quick(a,j)
