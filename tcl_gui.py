@@ -18,6 +18,7 @@ from tcl_vendor_evidence import collect as vendor_evidence
 from tcl_system import apply as apply_packages, restore as restore_packages
 from tcl_remove import RECOMMENDED, ADVANCED, catalog as removal_catalog, preview as removal_preview, operation as removal_operation
 from tcl_contain import probe_firmware as containment_probe, operation as containment_operation
+from tcl_fw_audit import audit_framework_gate, shizuku_canta_readiness, verify_actual_uninstall, customization_feasibility
 from tcl_oem import CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
@@ -49,12 +50,14 @@ class App:
         self.button(bar,'Detect / preview',lambda:self.run_device(overview)); self.button(bar,'Performance sample',lambda:self.run_device(lambda a:sample(a,5))); self.button(bar,'ART / vendor / GPU',lambda:self.run_device(self.vendor))
         quick=ttk.LabelFrame(frame,text='Tablet optimization — preview first',padding=6);quick.pack(fill='x',pady=4)
         self.button(quick,'Quick preview',lambda:self.run_device(quick_preview));self.button(quick,'Quick optimize',lambda:self.mutate('quick'));self.button(quick,'Undo quick',lambda:self.mutate('quick',True));self.button(quick,'NPS eligibility',lambda:self.run_device(nps_probe));self.button(quick,'Restrict NPS',lambda:self.mutate('nps'));self.button(quick,'Restore NPS',lambda:self.mutate('nps',True))
-        removal=ttk.LabelFrame(frame,text='Remove unwanted factory apps — user 0 (blocked on TCL 8188X/8REI user firmware)',padding=6);removal.pack(fill='x',pady=4)
+        removal=ttk.LabelFrame(frame,text='Remove unwanted factory apps — user 0 (Books refused on 8188X/8REI; others untested)',padding=6);removal.pack(fill='x',pady=4)
         remove_row=ttk.Frame(removal);remove_row.pack(fill='x')
         self.button(remove_row,'Removal list',lambda:self.run_device(removal_catalog));self.button(remove_row,'Remove recommended',lambda:self.remove_apps(True));self.button(remove_row,'Restore removed',lambda:self.remove_apps(restore=True))
         remove_row=ttk.Frame(removal);remove_row.pack(fill='x',pady=3)
-        ttk.Combobox(remove_row,textvariable=self.removal,values=RECOMMENDED+ADVANCED,state='readonly',width=31).pack(side='left');self.button(remove_row,'Remove selected',self.remove_apps)
-        contain=ttk.LabelFrame(frame,text='Alternative containment — reversible deep-freeze (disable + suspend + background/standby)',padding=6);contain.pack(fill='x',pady=4)
+        ttk.Combobox(remove_row,textvariable=self.removal,values=RECOMMENDED+ADVANCED,state='readonly',width=31).pack(side='left');self.button(remove_row,'Remove selected',self.remove_apps);self.button(remove_row,'Verify uninstall',lambda:self.run_device(lambda a:verify_actual_uninstall(a,self.removal.get())))
+        audit=ttk.LabelFrame(frame,text='Read-only firmware gate & actual-removal investigation (zero writes)',padding=6);audit.pack(fill='x',pady=4)
+        self.button(audit,'Firmware gate audit',lambda:self.run_device(audit_framework_gate));self.button(audit,'Shizuku / Canta check',lambda:self.run_device(shizuku_canta_readiness));self.button(audit,'Customization audit',lambda:self.run_device(customization_feasibility))
+        contain=ttk.LabelFrame(frame,text='Optional containment (NOT actual uninstallation — disable + explicit app-ops)',padding=6);contain.pack(fill='x',pady=4)
         self.button(contain,'Firmware probe',lambda:self.run_device(containment_probe));self.button(contain,'Contain recommended',lambda:self.contain_apps(True));self.button(contain,'Contain selected',self.contain_apps);self.button(contain,'Restore containment',lambda:self.contain_apps(restore=True))
         oem=ttk.LabelFrame(frame,text='Manufacturer experiments — one package at a time',padding=6);oem.pack(fill='x',pady=4)
         ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore OEM',lambda:self.mutate('oem',True))
@@ -146,7 +149,7 @@ class App:
         packages=RECOMMENDED if recommended else (self.removal.get(),)
         advanced=not restore and any(p in ADVANCED for p in packages)
         if advanced and not messagebox.askyesno('Advanced containment','Do you not need this app, and have you successfully disabled, tested normal device functionality, and restored this exact package? Its dependencies are not certified safe.'):return
-        if not messagebox.askyesno('Containment authorization','Restore all apps recorded by this containment journal?' if restore else 'Apply reversible multi-layer containment (disable-user, suspend, background appops ignore, restricted standby bucket, force-stop):\n'+'\n'.join(packages)+'\nFactory APK and user data are preserved. Proceed?'):return
+        if not messagebox.askyesno('Containment authorization','Restore all apps recorded by this containment journal?' if restore else 'Apply reversible containment (disable-user + explicit background app-ops ignore; NOT actual uninstallation):\n'+'\n'.join(packages)+'\nFactory APK and user data are preserved. Proceed?'):return
         self.run_device(lambda a:containment_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'contain',packages,advanced))
     def oem_check(self):
         p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))

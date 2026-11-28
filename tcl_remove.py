@@ -43,8 +43,8 @@ class FirmwareRemovalBlockedError(RuntimeError):
         self.detail = (detail or '').strip()
         super().__init__(
             f'TCL firmware refused user-0 system package removal for {package}: {self.detail}. '
-            'Other ADB frontends hit the same restriction. Pre-write journal retained; '
-            'run Restore removed to reconcile unchanged state, or use reversible containment (tcl_contain.py).'
+            'Standard ADB frontends invoke the same pm uninstall command. Pre-write journal retained; '
+            'run Restore removed to reconcile unchanged state, or run tcl_fw_audit.py (read-only) to locate the firmware gate.'
         )
 
 def select(packages, advanced=False):
@@ -109,7 +109,7 @@ def catalog(adb):
                 'installed':installed,
                 'enabled':state,
                 'factory_candidate':True,
-                'firmware_removal_note':'Confirmed blocked on TCL 8188X/8REI user firmware (User version can not delete system package); use Firmware probe or reversible containment.',
+                'firmware_removal_note':'User-0 pm uninstall confirmed refused for com.google.android.apps.books on TCL 8188X/8REI (other candidates untested); run Firmware gate audit (read-only) to locate gate scope.',
             }
         except Exception as e: results[p]={'factory_candidate':False,'reason':str(e)}
     raw=adb.run('shell','pm','list','packages','--user','0')

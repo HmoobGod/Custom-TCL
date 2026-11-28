@@ -148,6 +148,7 @@ def main():
     funcs={'quick':apply_quick,'undo':restore_quick,'nps-restrict':apply_nps,'nps-restore':restore_nps}
     with lock(folder/'TCL-gui-operation.json'):
         if (folder/'TCL-remove-restore.json').exists():raise RuntimeError('Restore removal batch first')
+        if (folder/'TCL-contain-restore.json').exists():raise RuntimeError('Restore containment batch first')
         if a.mode=='nps-restrict' and (folder/'TCL-oem-restore.json').exists():raise RuntimeError('Restore OEM trial first')
         if a.mode in ('quick','undo') and any((folder/('TCL-'+k+'-restore.json')).exists() for k in ('ui','packages')): raise RuntimeError('Restore separate GUI profiles first')
         print(json.dumps(funcs[a.mode](adb,folder/('TCL-nps-restore.json' if a.mode.startswith('nps') else 'TCL-quick-restore.json')),indent=2))

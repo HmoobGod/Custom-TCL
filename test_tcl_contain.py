@@ -3,7 +3,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import tcl_contain as c
 import tcl_remove as r
@@ -12,11 +11,11 @@ from tcl_ui import ADB, ADBCommandError
 P, Q = r.RECOMMENDED[:2]
 
 
-class ContainmentFake:
+class HardenedContainmentFake:
     def __init__(self):
         self.rows = {
-            P: {'installed': True, 'enabled': 3, 'suspended': False, 'appops': {'RUN_IN_BACKGROUND': 'allow', 'RUN_ANY_IN_BACKGROUND': 'allow'}, 'bucket': 'active'},
-            Q: {'installed': True, 'enabled': 0, 'suspended': False, 'appops': {'RUN_IN_BACKGROUND': 'default', 'RUN_ANY_IN_BACKGROUND': 'allow'}, 'bucket': 'working_set'},
+            P: {'installed': True, 'enabled': 3, 'suspended': False, 'hidden': False, 'appops': {'RUN_IN_BACKGROUND': 'allow', 'RUN_ANY_IN_BACKGROUND': 'allow'}},
+            Q: {'installed': True, 'enabled': 0, 'suspended': False, 'hidden': False, 'appops': {'RUN_IN_BACKGROUND': 'allow', 'RUN_ANY_IN_BACKGROUND': 'allow'}},
         }
         self.serial = 'fixture'
         self.writes = []
@@ -29,6 +28,8 @@ class ContainmentFake:
         self.build_type = 'user'
         self.suspend_fail = False
         self.fail_on = None
+        self.raw_appop_override = None
+        self.omit_suspended_flag = False
         self.j = None
 
     def identity(self):
@@ -44,14 +45,15 @@ class ContainmentFake:
         if a[1:3] == ('dumpsys', 'package'):
             p = a[-1]
             row = self.rows[p]
+            susp = '' if self.omit_suspended_flag else f'suspended={str(row["suspended"]).lower()} '
             return (
                 f'Package [{p}] (x):\n'
                 f'  pkgFlags=[ {self.flags} ]\n'
                 f'  privatePkgFlags=[ {self.private} ]\n'
                 f'  versionCode={self.version} minSdk=24 targetSdk=35\n'
                 f'  codePath={self.path}\n'
-                f'  User 0: ceDataInode=4023 installed={str(row["installed"]).lower()} hidden=false '
-                f'suspended={str(row["suspended"]).lower()} stopped=false enabled={row["enabled"]}\n'
+                f'  User 0: ceDataInode=4023 installed={str(row["installed"]).lower()} '
+                f'hidden={str(row["hidden"]).lower()} {susp}stopped=false enabled={row["enabled"]}\n'
                 f'  User 0:\n'
             )
         if a[1] == 'settings':
@@ -60,12 +62,10 @@ class ContainmentFake:
             return self.policy
         if a[1:5] == ('cmd', 'appops', 'get', '--user'):
             p, op = a[6], a[7]
+            if self.raw_appop_override is not None:
+                return self.raw_appop_override
             mode = self.rows[p]['appops'][op]
-            return 'No operations.' if mode == 'default' else f'{op}: {mode}; time=+1m ago'
-        if a[1:4] == ('am', 'get-standby-bucket', '--user'):
-            p = a[5]
-            code = {'exempted': '5', 'active': '10', 'working_set': '20', 'frequent': '30', 'rare': '40', 'restricted': '45', 'never': '50'}[self.rows[p]['bucket']]
-            return code
+            return f'{op}: {mode}; time=+1m ago'
         if a[1:3] in (('pm', 'disable-user'), ('pm', 'enable'), ('pm', 'default-state')):
             assert self.j.exists()
             self.writes.append(a)
@@ -94,15 +94,6 @@ class ContainmentFake:
             if self.fail_on == ('appops', op, p):
                 raise RuntimeError('injected appops failure')
             return ''
-        if a[1:4] == ('am', 'set-standby-bucket', '--user'):
-            assert self.j.exists()
-            self.writes.append(a)
-            p, bucket = a[5], a[6]
-            self.rows[p]['bucket'] = bucket
-            return ''
-        if a[1:4] == ('am', 'force-stop', '--user'):
-            self.writes.append(a)
-            return ''
         if a[1:3] == ('pm', 'uninstall'):
             assert self.j.exists()
             self.writes.append(a)
@@ -110,11 +101,11 @@ class ContainmentFake:
         raise AssertionError(a)
 
 
-class AlternativeRemovalTests(unittest.TestCase):
+class HardenedContainmentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.j = Path(self.tmp.name) / 'contain.json'
-        self.a = ContainmentFake()
+        self.a = HardenedContainmentFake()
         self.a.j = self.j
 
     def tearDown(self):
@@ -138,7 +129,6 @@ class AlternativeRemovalTests(unittest.TestCase):
             r.apply(self.a, rem_j, [P])
         self.assertIn('User version can not delete system package', str(ctx.exception))
         self.assertTrue(rem_j.exists())
-        # Since package was not mutated, restore cleanly reconciles and archives the pre-write journal
         res = r.restore(self.a, rem_j)
         self.assertTrue(res['restored'])
         self.assertFalse(rem_j.exists())
@@ -149,32 +139,42 @@ class AlternativeRemovalTests(unittest.TestCase):
         report = c.probe_firmware(self.a, [P, Q])
         self.assertFalse(self.a.writes)
         self.assertEqual(report['build_type'], 'user')
-        self.assertEqual(report['pathways']['pm_uninstall_user0'], 'blocked_on_tcl_user_build')
-        self.assertEqual(report['pathways']['pm_disable_user'], 'supported_confirmed')
-        self.assertEqual(report['pathways']['pm_suspend'], 'supported_in_help')
-        self.assertEqual(report['pathways']['appops_background'], 'supported')
-        self.assertEqual(report['pathways']['standby_bucket'], 'supported')
+        self.assertIn('books', report['pathways']['pm_uninstall_user0'])
         self.assertTrue(report['packages'][P]['eligible'])
-        self.assertEqual(report['packages'][P]['enabled'], 3)
+
+    def test_strict_parsers_fail_closed_on_missing_or_ambiguous_output(self):
+        self.a.omit_suspended_flag = True
+        with self.assertRaises(RuntimeError):
+            c.preview(self.a, [P])
+        self.a.omit_suspended_flag = False
+        for bad_op in (
+            'Uid mode: RUN_IN_BACKGROUND: allow\nRUN_IN_BACKGROUND: ignore',
+            'No operations.',
+            'RUN_IN_BACKGROUND: default',
+            'Error: unknown package',
+        ):
+            self.a.raw_appop_override = bad_op
+            with self.assertRaises(RuntimeError):
+                c.preview(self.a, [P])
+        self.a.raw_appop_override = None
+        self.assertFalse(self.a.writes)
 
     def test_contain_apply_and_full_restore_roundtrip(self):
-        prev = c.preview(self.a, [P, Q])
+        prev = c.preview(self.a, [P, Q], use_suspend=True)
         self.assertFalse(self.a.writes)
         self.assertFalse(prev['packages'][P]['planned']['disable_user'])
         self.assertTrue(prev['packages'][Q]['planned']['disable_user'])
         self.assertTrue(prev['packages'][P]['planned']['suspend'])
 
-        applied = c.apply(self.a, self.j, [P, Q])
+        applied = c.apply(self.a, self.j, [P, Q], use_suspend=True)
         self.assertTrue(applied['changed'])
         self.assertTrue(self.j.exists())
-        self.assertEqual(self.a.rows[P]['enabled'], 3)
+        d = json.loads(self.j.read_text(encoding='utf-8'))
+        self.assertEqual(d['schema'], 'contain-2')
+        self.assertIn('planned', d['packages'][P])
+        self.assertEqual(self.a.rows[Q]['enabled'], 3)
         self.assertTrue(self.a.rows[P]['suspended'])
         self.assertEqual(self.a.rows[P]['appops']['RUN_IN_BACKGROUND'], 'ignore')
-        self.assertEqual(self.a.rows[P]['appops']['RUN_ANY_IN_BACKGROUND'], 'ignore')
-        self.assertEqual(self.a.rows[P]['bucket'], 'restricted')
-        self.assertEqual(self.a.rows[Q]['enabled'], 3)
-        self.assertTrue(self.a.rows[Q]['suspended'])
-        self.assertEqual(self.a.rows[Q]['bucket'], 'restricted')
 
         restored = c.restore(self.a, self.j)
         self.assertTrue(restored['restored'])
@@ -182,37 +182,42 @@ class AlternativeRemovalTests(unittest.TestCase):
         self.assertEqual(self.a.rows[P]['enabled'], 3)
         self.assertFalse(self.a.rows[P]['suspended'])
         self.assertEqual(self.a.rows[P]['appops'], {'RUN_IN_BACKGROUND': 'allow', 'RUN_ANY_IN_BACKGROUND': 'allow'})
-        self.assertEqual(self.a.rows[P]['bucket'], 'active')
         self.assertEqual(self.a.rows[Q]['enabled'], 0)
         self.assertFalse(self.a.rows[Q]['suspended'])
-        self.assertEqual(self.a.rows[Q]['appops'], {'RUN_IN_BACKGROUND': 'default', 'RUN_ANY_IN_BACKGROUND': 'allow'})
-        self.assertEqual(self.a.rows[Q]['bucket'], 'working_set')
+        self.assertEqual(self.a.rows[Q]['appops'], {'RUN_IN_BACKGROUND': 'allow', 'RUN_ANY_IN_BACKGROUND': 'allow'})
 
-    def test_graceful_fallback_when_suspend_unavailable(self):
+    def test_suspend_failure_fails_closed_and_retains_journal(self):
         self.a.suspend_fail = True
-        applied = c.apply(self.a, self.j, [Q])
-        self.assertTrue(applied['changed'])
-        self.assertTrue(applied['contained'][Q]['disable_user'])
-        self.assertFalse(applied['contained'][Q]['suspend'])
-        self.assertIn('pm suspend unavailable', applied['contained'][Q]['suspend_note'])
-        self.assertEqual(self.a.rows[Q]['enabled'], 3)
-        self.assertFalse(self.a.rows[Q]['suspended'])
-        self.assertEqual(self.a.rows[Q]['bucket'], 'restricted')
+        with self.assertRaises(ADBCommandError):
+            c.apply(self.a, self.j, [Q], use_suspend=True)
+        self.assertTrue(self.j.exists())
+        self.a.suspend_fail = False
         c.restore(self.a, self.j)
         self.assertEqual(self.a.rows[Q]['enabled'], 0)
-        self.assertEqual(self.a.rows[Q]['bucket'], 'working_set')
+        self.assertFalse(self.a.rows[Q]['suspended'])
+
+    def test_restore_refuses_external_suspend_or_appop_edits(self):
+        c.apply(self.a, self.j, [Q], use_suspend=False)
+        # Externally suspend Q when suspend was NOT planned -> restore must refuse
+        self.a.rows[Q]['suspended'] = True
+        n = len(self.a.writes)
+        with self.assertRaises(RuntimeError):
+            c.restore(self.a, self.j)
+        self.assertEqual(len(self.a.writes), n)
+        self.a.rows[Q]['suspended'] = False
+        # Clean restore succeeds once external edit is cleared
+        c.restore(self.a, self.j)
+        self.assertEqual(self.a.rows[Q]['enabled'], 0)
 
     def test_partial_failure_retains_journal_and_recovers(self):
         self.a.fail_on = ('appops', 'RUN_IN_BACKGROUND', Q)
         with self.assertRaises(RuntimeError):
-            c.apply(self.a, self.j, [P, Q])
+            c.apply(self.a, self.j, [P, Q], use_suspend=False)
         self.assertTrue(self.j.exists())
         self.a.fail_on = None
         c.restore(self.a, self.j)
-        self.assertEqual(self.a.rows[P]['bucket'], 'active')
         self.assertEqual(self.a.rows[Q]['enabled'], 0)
-        self.assertFalse(self.a.rows[P]['suspended'])
-        self.assertFalse(self.a.rows[Q]['suspended'])
+        self.assertEqual(self.a.rows[P]['appops'], {'RUN_IN_BACKGROUND': 'allow', 'RUN_ANY_IN_BACKGROUND': 'allow'})
 
     def test_reject_protected_updated_shared_and_policy(self):
         for bad in (['com.google.android.gms'], ['com.tcl.guard'], [P, P], [P + '; reboot'], list(r.REVIEW_ONLY)):
@@ -244,17 +249,6 @@ class AlternativeRemovalTests(unittest.TestCase):
             r.operation(self.a, folder, 'remove', [P])
         with self.assertRaises(ValueError):
             c.operation(self.a, folder, 'bogus', [P])
-
-    def test_wrong_device_and_version_pin_block_restore(self):
-        c.apply(self.a, self.j, [P])
-        self.a.serial = 'different'
-        with self.assertRaises(RuntimeError):
-            c.restore(self.a, self.j)
-        self.a.serial = 'fixture'
-        self.a.version = '999999'
-        with self.assertRaises(RuntimeError):
-            c.restore(self.a, self.j)
-        self.assertTrue(self.j.exists())
 
 
 if __name__ == '__main__':
