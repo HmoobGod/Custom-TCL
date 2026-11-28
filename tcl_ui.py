@@ -15,6 +15,16 @@ TARGET = '0.5'
 def valid(value):
     return isinstance(value, str) and re.fullmatch(r'(?:[0-9]{1,2})(?:\.[0-9]{1,6})?', value) is not None
 
+class ADBCommandError(RuntimeError):
+    def __init__(self, command, returncode, stdout='', stderr=''):
+        self.command = tuple(command)
+        self.returncode = returncode
+        self.stdout = (stdout or '').strip()
+        self.stderr = (stderr or '').strip()
+        detail = ' | '.join(part for part in (self.stdout, self.stderr) if part)
+        message = f'ADB command failed (exit {returncode}): {detail}' if detail else f'ADB command failed (exit {returncode})'
+        super().__init__(message)
+
 class ADB:
     def __init__(self, path):
         self.path = str(Path(path).resolve())
@@ -28,7 +38,10 @@ class ADB:
 
     def run(self, *args):
         command = [self.path] + (['-s', self.serial] if self.serial else []) + list(args)
-        return subprocess.run(command, check=True, capture_output=True, text=True, timeout=20).stdout.strip()
+        proc = subprocess.run(command, check=False, capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0:
+            raise ADBCommandError(command, proc.returncode, proc.stdout, proc.stderr)
+        return proc.stdout.strip()
 
     def identity(self):
         if self.run('shell','getprop','ro.product.model') != MODEL or self.run('shell','getprop','ro.build.fingerprint') != FIRMWARE or self.run('shell','am','get-current-user') != '0':
