@@ -54,7 +54,7 @@ class App:
         remove_row=ttk.Frame(removal);remove_row.pack(fill='x',pady=3)
         ttk.Combobox(remove_row,textvariable=self.removal,values=RECOMMENDED+ADVANCED,state='readonly',width=31).pack(side='left');self.button(remove_row,'Remove selected',self.remove_apps)
         oem=ttk.LabelFrame(frame,text='Optional app / manufacturer trials — one package at a time',padding=6);oem.pack(fill='x',pady=4)
-        ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore OEM',lambda:self.mutate('oem',True))
+        ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore selected',lambda:self.mutate('oem',True));self.button(oem,'Restore all',lambda:self.mutate('oem',True,True))
         controls=ttk.LabelFrame(frame,text='Benchmark — repeat identical workload before / after',padding=8); controls.pack(fill='x')
         for i,(label,var,width) in enumerate([('Workload',self.workload,32),('Profile',self.profile,18),('Samples',self.count,5),('Seconds',self.seconds,5)]):
             ttk.Label(controls,text=label).grid(row=0,column=i,sticky='w'); ttk.Entry(controls,textvariable=var,width=width).grid(row=1,column=i,sticky='ew',padx=(0,8)); controls.columnconfigure(i,weight=1 if i<2 else 0)
@@ -140,11 +140,13 @@ class App:
         self.run_device(lambda a:removal_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'remove',packages,advanced))
     def oem_check(self):
         p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
-    def mutate(self,kind,restore=False):
+    def mutate(self,kind,restore=False,restore_all=False):
         if self.busy:return
         p=self.oem.get() if kind=='oem' else self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else 'animations'
         mode=self.mode.get()
         action='Restore recorded '+kind if restore else 'Apply '+kind+' '+p+(' '+mode if kind=='game' else '')
+        if kind=='oem' and restore:
+            action='Restore ALL recorded optional apps' if restore_all else 'Restore only '+p
         if kind=='oem' and not restore:
             action += '\n'+CANDIDATES[p]+'\nThis is experimental, not certified safe. Review candidate evidence first.'
             if p=='com.google.android.apps.photos':
@@ -162,7 +164,7 @@ class App:
                     return restore_quick(a,j) if restore else apply_quick(a,j)
                 if kind=='oem':
                     if not restore and (folder/'TCL-nps-restore.json').exists():raise RuntimeError('Restore NPS restriction before OEM trial')
-                    return oem_restore(a,j) if restore else oem_apply(a,j,p)
+                    return oem_restore(a,j,None if restore_all else p) if restore else oem_apply(a,j,p)
                 if kind=='nps':
                     if not restore and (folder/'TCL-oem-restore.json').exists():raise RuntimeError('Restore OEM trial first')
                     return restore_nps(a,j) if restore else apply_nps(a,j)

@@ -1,5 +1,7 @@
 """Individually authorized, reversible OEM disable experiments; never part of Quick Optimize."""
 import json
+import os
+from uuid import uuid4
 import re
 from pathlib import Path
 from tcl_ui import lock, save
@@ -15,6 +17,7 @@ CANDIDATES = {
 
 # Disable-only optional apps must never enter the removal allowlist.
 DISABLE_ONLY = {
+    'com.google.android.apps.docs': 'Google Drive: only if file sync, uploads, offline documents and project file access are not needed on this tablet; verify alternative access and no pending uploads.',
     'com.google.android.apps.photos': 'Google Photos: only if backup, photo viewing and editing are not needed on this tablet; verify alternative gallery and backups first.',
 }
 DISABLE_CANDIDATES = {**CANDIDATES, **DISABLE_ONLY}
@@ -130,26 +133,97 @@ def set_state(adb,p,state):
     if type(state) is not int or state not in (0,1,3): raise ValueError('Invalid state')
     adb.run('shell','pm',{0:'default-state',1:'enable',3:'disable-user'}[state],'--user','0',p)
 
-def apply(adb,journal,p):
-    with lock(journal):
-        if journal.exists(): raise RuntimeError('Restore prior OEM trial first')
-        info=preview(adb,p)
-        if info['original']==3:return {'changed':False}
-        data={k:v for k,v in info.items() if k!='warning'}
-        save(journal,{'schema':'oem-1',**data})
-        if preview(adb,p)!=info: raise RuntimeError('Package changed; journal retained')
-        set_state(adb,p,3)
-        if adb.identity()!=info['device'] or identity(adb,p)!=(info['pin'],3): raise RuntimeError('Readback failed; journal retained')
-        return {'changed':True,'package':p,'warning':info['warning']}
+def read_ledger(adb,journal):
+    d=json.loads(journal.read_text(encoding='utf-8'))
+    if not isinstance(d,dict) or d.get('device')!=adb.identity(): raise RuntimeError('Invalid journal/device')
+    if d.get('schema')=='oem-1' and set(d)=={'schema','device','package','pin','original'}:
+        check_package(d['package'])
+        rows={d['package']:{'pin':d['pin'],'original':d['original']}}
+    elif d.get('schema')=='oem-2' and set(d)=={'schema','device','packages'} and isinstance(d['packages'],dict) and d['packages']:
+        rows=d['packages']
+    else: raise RuntimeError('Invalid journal')
+    for p,row in rows.items():
+        check_package(p)
+        if not isinstance(row,dict) or set(row)!={'pin','original'} or type(row['original']) is not int or row['original'] not in (0,1): raise RuntimeError('Invalid journal row')
+        pin=row['pin']
+        if not isinstance(pin,dict) or set(pin)!={'uid','version','path'} or type(pin['uid']) is not int or not 10000<=pin['uid']<=19999 or not isinstance(pin['version'],str) or not re.fullmatch(r'[0-9]+',pin['version']) or not isinstance(pin['path'],str) or not pin['path'].startswith('/'):
+            raise RuntimeError('Invalid journal pin')
+    return {'schema':'oem-2','device':d['device'],'packages':rows}
 
-def restore(adb,journal):
+
+def replace_ledger(journal,data):
+    # Same-directory durable temporary write, then atomic replacement. Keep
+    # original file intact if preparing the replacement fails.
+    tmp=journal.with_name(journal.name+'.pending.'+uuid4().hex)
+    try:
+        save(tmp,data)
+        os.replace(tmp,journal)
+        if os.name!='nt':
+            fd=os.open(str(journal.parent),os.O_RDONLY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+    finally:
+        if tmp.exists(): tmp.unlink()
+
+
+def verify_rows(adb,dev,rows,allow_original=False):
+    for p,row in rows.items():
+        if adb.identity()!=dev: raise RuntimeError('Device changed; journal retained')
+        pin,state=identity(adb,p)
+        if pin!=row['pin'] or state not in ((3,row['original']) if allow_original else (3,)):
+            raise RuntimeError('Recorded app changed or previous disable incomplete; journal retained')
+    if adb.identity()!=dev: raise RuntimeError('Device changed; journal retained')
+
+
+def apply(adb,journal,p):
+    check_package(p)
     with lock(journal):
-        d=json.loads(journal.read_text(encoding='utf-8'))
-        if not isinstance(d,dict) or set(d)!={'schema','device','package','pin','original'} or d['schema']!='oem-1' or d['device']!=adb.identity() or type(d['original']) is not int or d['original'] not in (0,1): raise RuntimeError('Invalid journal')
-        p=d['package']; check_package(p); pin,state=identity(adb,p)
-        if pin!=d['pin'] or state not in (3,d['original']):raise RuntimeError('Package identity/state changed; journal retained')
-        if state!=d['original']:
-            if adb.identity()!=d['device'] or identity(adb,p)!=(pin,state):raise RuntimeError('Device/package changed')
-            set_state(adb,p,d['original'])
-        if adb.identity()!=d['device'] or identity(adb,p)!=(pin,d['original']):raise RuntimeError('Restore readback failed')
+        old=read_ledger(adb,journal) if journal.exists() else None
+        rows=old['packages'] if old else {}
+        if old: verify_rows(adb,old['device'],rows)
+        info=preview(adb,p);dev=info['device']
+        if old and old['device']!=dev: raise RuntimeError('Device changed; journal retained')
+        if info['original']==3:return {'changed':False}
+        if p in rows: raise RuntimeError('Existing ledger conflict')
+        row={'pin':info['pin'],'original':info['original']}
+        if old:
+            replace_ledger(journal,{'schema':'oem-2','device':dev,'packages':{**rows,p:row}})
+        else:
+            # Preserve exact legacy format for a single app.
+            save(journal,{'schema':'oem-1','device':dev,'package':p,**row})
+        if preview(adb,p)!=info: raise RuntimeError('Package changed; journal retained')
+        verify_rows(adb,dev,rows)
+        if adb.identity()!=dev or identity(adb,p)!=(row['pin'],row['original']): raise RuntimeError('Package changed; journal retained')
+        set_state(adb,p,3)
+        verify_rows(adb,dev,{**rows,p:row})
+        return {'changed':True,'package':p,'total_recorded':len(rows)+1,'warning':info['warning']}
+
+
+def restore(adb,journal,package=None):
+    with lock(journal):
+        d=read_ledger(adb,journal);rows=d['packages'];dev=d['device']
+        if package is not None:
+            check_package(package)
+            if package not in rows: raise RuntimeError('Selected app not recorded in recovery ledger')
+        targets=rows if package is None else {package:rows[package]}
+        remaining={p:row for p,row in rows.items() if p not in targets}
+        # Refuse conflicting state before ANY write; leave other apps disabled.
+        verify_rows(adb,dev,targets,allow_original=True)
+        verify_rows(adb,dev,remaining)
+        for p,row in reversed(list(targets.items())):
+            pin,state=identity(adb,p)
+            if adb.identity()!=dev or pin!=row['pin'] or state not in (3,row['original']): raise RuntimeError('Package identity/state changed; journal retained')
+            if state!=row['original']:
+                if adb.identity()!=dev or identity(adb,p)!=(pin,state):raise RuntimeError('Device/package changed')
+                set_state(adb,p,row['original'])
+            if adb.identity()!=dev or identity(adb,p)!=(pin,row['original']):raise RuntimeError('Restore readback failed')
+        verify_rows(adb,dev,remaining)
+        for p,row in targets.items():
+            if adb.identity()!=dev or identity(adb,p)!=(row['pin'],row['original']): raise RuntimeError('Final restore readback failed')
+        if remaining:
+            # Save complete previous recovery information before shrinking the active ledger.
+            receipt=journal.with_name(journal.name+'.restored.'+uuid4().hex+'.json')
+            save(receipt,{'schema':'oem-2','device':dev,'packages':targets})
+            replace_ledger(journal,{'schema':'oem-2','device':dev,'packages':remaining})
+            return {'restored':True,'package':package,'remaining':len(remaining),'archive':str(receipt)}
         return {'restored':True,'archive':archive(journal)}
