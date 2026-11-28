@@ -16,6 +16,7 @@ from tcl_gba_workbench import Trial, SealedTrial, clone_config, OPTIONS
 from tcl_gba_bench import compare as gba_compare
 from tcl_vendor_evidence import collect as vendor_evidence
 from tcl_system import apply as apply_packages, restore as restore_packages
+from tcl_oem import CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
 
@@ -35,6 +36,7 @@ class App:
     def __init__(self, root, adb_factory=ADB):
         self.root=root; self.adb_factory=adb_factory; self.events=queue.Queue(); self.busy=False; self.last=None
         self.adb=tk.StringVar(value=str(Path('adb.exe').resolve())); self.workload=tk.StringVar(value='Idle, screen on'); self.profile=tk.StringVar(value='Before'); self.count=tk.StringVar(value='5'); self.seconds=tk.StringVar(value='5'); self.status=tk.StringVar(value='Ready — changes require confirmation'); self.game=tk.StringVar(value=GAMES[0]); self.mode=tk.StringVar(value='performance'); self.art=tk.StringVar(value=ART_TARGETS[0]); self.vendor_pkg=tk.StringVar(value=OBSERVE[0]); self.package=tk.StringVar(value=sorted(APPROVED)[0])
+        self.oem=tk.StringVar(value=next(iter(CANDIDATES)))
         root.title('Custom-TCL | Performance Workbench'); root.geometry('1050x800'); root.minsize(690,500)
         frame=ttk.Frame(root,padding=16); frame.pack(fill='both',expand=True)
         ttk.Label(frame,text='Custom-TCL Performance Workbench',font=('Segoe UI',18,'bold')).pack(anchor='w')
@@ -44,6 +46,8 @@ class App:
         self.button(bar,'Detect / preview',lambda:self.run_device(overview)); self.button(bar,'Performance sample',lambda:self.run_device(lambda a:sample(a,5))); self.button(bar,'ART / vendor / GPU',lambda:self.run_device(self.vendor))
         quick=ttk.LabelFrame(frame,text='Tablet optimization — preview first',padding=6);quick.pack(fill='x',pady=4)
         self.button(quick,'Quick preview',lambda:self.run_device(quick_preview));self.button(quick,'Quick optimize',lambda:self.mutate('quick'));self.button(quick,'Undo quick',lambda:self.mutate('quick',True));self.button(quick,'NPS eligibility',lambda:self.run_device(nps_probe));self.button(quick,'Restrict NPS',lambda:self.mutate('nps'));self.button(quick,'Restore NPS',lambda:self.mutate('nps',True))
+        oem=ttk.LabelFrame(frame,text='Manufacturer experiments — one package at a time',padding=6);oem.pack(fill='x',pady=4)
+        ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore OEM',lambda:self.mutate('oem',True))
         controls=ttk.LabelFrame(frame,text='Benchmark — repeat identical workload before / after',padding=8); controls.pack(fill='x')
         for i,(label,var,width) in enumerate([('Workload',self.workload,32),('Profile',self.profile,18),('Samples',self.count,5),('Seconds',self.seconds,5)]):
             ttk.Label(controls,text=label).grid(row=0,column=i,sticky='w'); ttk.Entry(controls,textvariable=var,width=width).grid(row=1,column=i,sticky='ew',padx=(0,8)); controls.columnconfigure(i,weight=1 if i<2 else 0)
@@ -120,11 +124,15 @@ class App:
         if value is None:return
         b=filedialog.asksaveasfilename(title='New private copy (never overwrite)',defaultextension='.cfg')
         if b:self.start(lambda:clone_config(a,b,key,value))
+    def oem_check(self):
+        p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
     def mutate(self,kind,restore=False):
         if self.busy:return
-        p=self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else 'animations'
+        p=self.oem.get() if kind=='oem' else self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else 'animations'
         mode=self.mode.get()
         action='Restore recorded '+kind if restore else 'Apply '+kind+' '+p+(' '+mode if kind=='game' else '')
+        if kind=='oem' and not restore:
+            action += '\n'+CANDIDATES[p]+'\nThis is experimental, not certified safe. Review candidate evidence first.'
         if not messagebox.askyesno('Explicit device authorization',action+'? Experimental, not yet physically validated. This changes tablet settings; keep recovery journal.'):return
         # Fixed private directory per installation. Existing CLI journals are not migrated.
         folder=Path.home()/'.custom-tcl';folder.mkdir(exist_ok=True)
@@ -135,7 +143,12 @@ class App:
                 if kind=='quick':
                     if any((folder/('TCL-'+k+'-restore.json')).exists() for k in ('ui','packages')): raise RuntimeError('Restore separate GUI UI/package profiles before quick optimize/undo')
                     return restore_quick(a,j) if restore else apply_quick(a,j)
-                if kind=='nps':return restore_nps(a,j) if restore else apply_nps(a,j)
+                if kind=='oem':
+                    if not restore and (folder/'TCL-nps-restore.json').exists():raise RuntimeError('Restore NPS restriction before OEM trial')
+                    return oem_restore(a,j) if restore else oem_apply(a,j,p)
+                if kind=='nps':
+                    if not restore and (folder/'TCL-oem-restore.json').exists():raise RuntimeError('Restore OEM trial first')
+                    return restore_nps(a,j) if restore else apply_nps(a,j)
                 if kind in ('ui','packages') and (folder/'TCL-quick-restore.json').exists():raise RuntimeError('Undo quick profile first')
                 if kind=='game':return restore_game(a,j) if restore else apply_game(a,j,p,mode)
                 if kind=='packages':

@@ -2,7 +2,9 @@ name: Windows candidate build
 on:
   workflow_dispatch:
   push:
-    branches: ['chatgpt/r5-gba-windows', 'chatgpt/r6-tablet-first']
+    branches: ['chatgpt/r5-gba-windows', 'chatgpt/r6-tablet-first', 'chatgpt/r7-oem-trials']
+  pull_request:
+    branches: ['main']
 permissions:
   contents: read
 jobs:
