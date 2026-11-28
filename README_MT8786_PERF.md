@@ -1,35 +1,7 @@
-# Custom-TCL — MediaTek MT8786V/N GPU Backbuffer Scale & Firmware Compatibility (Corrected)
+# MT8786 GPU overlay trial — corrected candidate
 
-**Target device:** TCL Tab 8 Gen 2 (`8188X`, `Venus_WF_NA_OM`), MediaTek `MT8786V/N` (Helio G80 family: 2× Cortex-A75 @ up to 2.0 GHz + 6× Cortex-A55 @ up to 1.8 GHz, ARM Mali-G52 MC2 @ up to 950 MHz), Android 14, firmware `8REI`.
+Replaces Antigravity R2 GameManager set/reset mutation with documented Android `device_config game_overlay` per-package configuration and standard Game Mode selection. Sources: https://developer.android.com/games/optimize/adpf/gamemode/gamemode-interventions ; https://android.googlesource.com/platform/frameworks/base/+/b3e07d83c8f5/services/core/java/com/android/server/app/GameManagerService.java ; https://android.googlesource.com/platform/frameworks/base/+/6fc235c6e4c706197b243057d3c4c6f8fe871641/services/core/java/com/android/server/app/GameManagerShellCommand.java ; https://android.googlesource.com/platform/cts/+/a5113835eff40c09deef5a4db5bcb843d2207407/tests/tests/time/shell_utils/common/android/app/time/cts/shell/DeviceConfigShellHelper.java . Upstream sources inform fixtures, not proof of 8REI support. No third-party code copied.
 
-**Base checkpoint:** PR10 `e467360546881d10522e71bac68856eac1f0c4e6` (`chatgpt/optional-background`)
-**Branch:** `antigravity/mt8786-perf`
-**Independent review addressed:** `12lCIDTCZRV2B6ngYD9QDTlkslFoviRSO`
+Require exact existing device gate, single running user 0 (overlay is device-wide), allowlisted game, unique ordinary UID, installed/enabled/unhidden/unsuspended exact package pin, absent key proven by list/get agreement and complete package-specific effective configuration with no performance entry. Unknown grammar, existing overlay (including literal null), existing performance config, other users, unknown or changed package state refuse. Existing other-mode effective config must be preserved. Only writes the new package key with mode=2,downscaleFactor=0.9/0.8/0.7 (no FPS/ANGLE/boost), then selects performance only after positive effective readback. Journal gpu-overlay-1 stores original mode, baseline full effective mode map, pin and scale before writes. Restore original mode first, then delete only owned key; requires exact positive original key absence and baseline config and mode, otherwise retain journal. Missing/readback failures do not prove absence. No GameManager set/reset, global DeviceConfig sync change, thermal or clock changes, indefinite fixed-perf or automatic FPS cap. Old gpu-int-1/2 journal not automatically restored; preserve and inspect separately. Shared GUI operation lock, no concurrent older CLI/device config writes. Explicit user confirmation required. Restart game manually after apply/restore; do not force stop. Readback is effective configuration, not proof of actual rendering. Asynchronous DeviceConfig propagation may block apply/restore until settled; retry restore after checking current state, never delete journal. Equal-value external writes and concurrent edits between final read and write cannot be distinguished; provenance limited to observable key and config. DeviceConfig service may deny writes, OEM may override config or game may opt out. No protected app data touched. Exact-device permission, grammar, behavior, power and FPS unverified. Prior PR10 executable remains fallback; never downgrade while GPU overlay journal active.
 
----
-
-## 1. All Five Independent-Review Defects Corrected
-
-1. **Prior override preservation & mode-scoped reset (`tcl_mtk_perf.py`):**
-   - `preview_gpu_intervention` / `apply_gpu_intervention` refuse when any preexisting `performance`-mode override (`downscale` or `fps`) is already present (never erases prior overrides whose provenance is unknown).
-   - `restore_gpu_intervention` executes **mode-scoped** `cmd game reset --mode performance --user 0 <pkg>` (never unscoped `cmd game reset`), preserving overrides on other modes (e.g., `battery`).
-2. **External-edit refusal & exact per-user package pin (`pin_game_package`, schema `gpu-int-2`):**
-   - Pins exact `uid`, `version`, `path`, `installed=true`, and `enabled in (0, 1)` in journal schema `gpu-int-2`.
-   - `restore_gpu_intervention` validates device identity, package pin, current mode, and current `performance`-mode override before any write — refusing to overwrite external downscale/FPS edits or mismatched package versions, and verifying both mode and override absence after rollback.
-3. **Positive readback & exact package/mode parsing (`parse_game_config`):**
-   - `apply_gpu_intervention` requires positive non-`None` `performance_downscale` matching the exact requested factor (and no unexpected FPS cap) — missing/unreadable `dumpsys game` output fails closed instead of reporting `changed=True`.
-   - `parse_game_config` uses exact package-token boundaries (so `com.retroarch` never matches `com.retroarch.aarch64`) and isolates `mode=performance`/`mode=2` from other modes, failing closed on ambiguous un-scoped lines.
-4. **No automatic FPS cap & fail-closed refresh-rate validation (`valid_fps_caps`):**
-   - Focused on genuine GPU backbuffer resolution downscaling (`0.9` / `0.8` / `0.7`) with no automatic FPS cap.
-   - `valid_fps_caps([])` returns `[]` (unknown display never permits FPS caps).
-5. **Single-pass thermal parser & removal of indefinite Fixed-Performance mutation:**
-   - `parse_thermal_status` matches numeric and named `Current Status:` lines in a single regex and fails closed on contradictory/duplicate lines (`Current Status: 0` + `Current Status: SEVERE`).
-   - Removed indefinite global Fixed-Performance mutation controls from `tcl_mtk_perf.py` and `tcl_gui.py` (Android's `FIXED_PERFORMANCE` is for repeatable benchmarking, not daily max-speed use). Read-only `probe_mt8786` reports missing readings as `None` (unknown) and service-list matches as hints only.
-
----
-
-## 2. Safeguards & Verification
-
-- **Preserves:** All **198 PR10 baseline tests** untouched, Photos disabled (`TCL-oem-restore.json` untouched), all protected apps, Widevine DRM, thermal daemons, OTA updates, and existing recovery journals.
-- **Automated tests:** **208 tests PASS** under Linux Xvfb (`198` PR10 baseline + `10` hardened MT8786 tests in [`test_tcl_mtk_perf.py`](test_tcl_mtk_perf.py)); `py_compile` PASS across all `.py` files.
-- **Physical tablet status:** Live `MT8786 probe` and hardware-measured GPU/thermal validation remain pending owner execution on `8188X`/`8REI`; actual GPU benefit depends on app and OEM support.
+Tests: original R2 208/208 independently reproduced; integrated candidate 218/218 Linux Xvfb (198 PR10 tests untouched, 10 R2 GPU scenarios adapted to AOSP effective configuration grammar and new ownership model, 10 new regressions). Original exact R2 archive/branch unchanged. Self-review conditional for isolated source staging, no physical use approval. No ART mutation (exact prior artifacts cannot be restored), no new RAM changes or measured gain, no emulator/benchmark work.

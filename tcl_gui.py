@@ -151,7 +151,7 @@ class App:
     def mtk_gpu(self,restore=False):
         if self.busy:return
         p=self.game.get();d=self.downscale.get()
-        msg='Restore recorded GPU backbuffer scale intervention (mode-scoped reset)?' if restore else f'Apply Android 14 GPU backbuffer downscale ({d}) for {p}?\nRestart target app after applying; benefit depends on app/OEM support. Reversible via mode-scoped cmd game reset.'
+        msg='Restore recorded GPU overlay and original game mode?' if restore else f'Apply Android 14 GPU backbuffer downscale ({d}) for {p}?\nRestart target app after applying; benefit depends on app/OEM support. Uses package-specific overlay; existing settings preserved or refused.'
         if not messagebox.askyesno('MT8786 GPU intervention',msg):return
         self.run_device(lambda a:gpu_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'apply',p,d))
     def oem_check(self):

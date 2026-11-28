@@ -27,6 +27,10 @@ class HardenedMT8786FakeADB:
         self.uid = 10123
         self.path = '/data/app/~~abc/com.fastemulator.gba-xyz'
         self.j = None
+        self.overlay = None
+        self.ignored_overlay = False
+        self.other_user = False
+        self.omit_after_delete = False
 
     def identity(self):
         return {
@@ -74,6 +78,28 @@ class HardenedMT8786FakeADB:
             return f'DisplayModeRecord{{id=1, width=800, height=1340, {self.refresh_rates}}}\n' if self.refresh_rates else ''
         if a[1:3] == ('service', 'list'):
             return '1 vendor.mediatek.hardware.mtkpower.IMtkPower/default\n2 game\n'
+        if a[1:4] == ('pm','list','users'):
+            return 'Users:\n  UserInfo{0:Owner:13} running' + ('\n  UserInfo{10:Other:10}' if self.other_user else '')
+        if a[1:4] == ('device_config','list','game_overlay'):
+            return '' if self.overlay is None else G+'='+self.overlay
+        if a[1:4] == ('device_config','get','game_overlay'):
+            return 'null' if self.overlay is None else self.overlay
+        if a[1:4] == ('device_config','put','game_overlay'):
+            assert self.j.exists();self.writes.append(a);self.overlay=a[-1]
+            if not self.ignored_overlay:self.perf_downscale=self.overlay.split('=')[-1]
+            return ''
+        if a[1:4] == ('device_config','delete','game_overlay'):
+            assert self.j.exists();self.writes.append(a);self.overlay=None;self.perf_downscale=None
+            if self.omit_after_delete:self.omit_game_readback=True
+            return ''
+        if a[1:4] == ('cmd','game','list-configs'):
+            if self.omit_game_readback:return ''
+            rows=[]
+            if self.perf_downscale is not None or self.perf_fps is not None:
+                rows.append(f'2=[Game Mode:2,Scaling:{self.perf_downscale or "-1.0"},Use Angle:false,Fps:{self.perf_fps or ""},Loading Boost Duration:-1]')
+            if self.battery_downscale is not None:
+                rows.append(f'3=[Game Mode:3,Scaling:{self.battery_downscale},Use Angle:false,Fps:,Loading Boost Duration:-1]')
+            return G+' interventions:\n[Name:'+G+' Modes: {'+', '.join(rows)+'}]'
         if a[1:4] == ('pm', 'list', 'packages'):
             return f'package:{G} uid:{self.uid}\npackage:com.retroarch uid:10124\npackage:com.retroarch.aarch64 uid:10125'
         if a[1:3] == ('dumpsys', 'package'):
@@ -199,14 +225,13 @@ class HardenedMT8786PerfTests(unittest.TestCase):
         self.a.omit_game_readback = True
         with self.assertRaises(RuntimeError):
             m.apply_gpu_intervention(self.a, j, G, '0.8')
-        self.assertTrue(j.exists())
+        self.assertFalse(j.exists())
+        self.assertFalse(self.a.writes)
 
         # Exact package token boundary: com.retroarch must NOT match com.retroarch.aarch64
-        dump = 'GameManagerService:\n  com.retroarch.aarch64: mode=performance downscaleFactor=0.7\n'
-        cfg_base = m.parse_game_config(dump, 'com.retroarch')
-        cfg_64 = m.parse_game_config(dump, 'com.retroarch.aarch64')
-        self.assertIsNone(cfg_base['performance_downscale'])
-        self.assertEqual(cfg_64['performance_downscale'], '0.7')
+        dump = 'com.retroarch.aarch64 interventions:\n[Name:com.retroarch.aarch64 Modes: {2=[Game Mode:2,Scaling:0.7,Use Angle:false,Fps:,Loading Boost Duration:-1]}]'
+        with self.assertRaises(RuntimeError):m.parse_game_config(dump,'com.retroarch')
+        self.assertEqual(m.parse_game_config(dump,'com.retroarch.aarch64')['2']['scale'],'0.7')
 
     def test_counterexample_4_unknown_display_returns_no_fps_caps(self):
         self.assertEqual(m.valid_fps_caps([]), [])
@@ -235,9 +260,9 @@ class HardenedMT8786PerfTests(unittest.TestCase):
         res = m.apply_gpu_intervention(self.a, j, G, '0.8')
         self.assertTrue(res['changed'])
         d = json.loads(j.read_text(encoding='utf-8'))
-        self.assertEqual(d['schema'], 'gpu-int-2')
+        self.assertEqual(d['schema'], 'gpu-overlay-1')
         self.assertEqual(d['pin']['version'], '100')
-        self.assertEqual(res['readback']['performance_downscale'], '0.8')
+        self.assertEqual(res['readback']['2']['scale'], '0.8')
 
         rest = m.restore_gpu_intervention(self.a, j)
         self.assertTrue(rest['restored'])
