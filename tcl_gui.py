@@ -64,7 +64,7 @@ class App:
         opt=ttk.LabelFrame(frame,text='Experimental profiles — explicit confirmation; review before hardware use',padding=6);opt.pack(fill='x',pady=4)
         row=ttk.Frame(opt);row.pack(fill='x');ttk.Combobox(row,textvariable=self.game,values=GAMES,state='readonly',width=30).pack(side='left');ttk.Combobox(row,textvariable=self.mode,values=MODES,state='readonly',width=13).pack(side='left',padx=4)
         self.button(row,'Game status',self.game_status);self.button(row,'Apply mode',lambda:self.mutate('game'));self.button(row,'Restore mode',lambda:self.mutate('game',True));self.button(row,'UI frames',self.frames)
-        row=ttk.Frame(opt);row.pack(fill='x',pady=4);ttk.Combobox(row,textvariable=self.package,values=sorted(APPROVED),state='readonly',width=39).pack(side='left');self.button(row,'Disable approved',lambda:self.mutate('packages'));self.button(row,'Restore packages',lambda:self.mutate('packages',True));self.button(row,'0.5x UI',lambda:self.mutate('ui'));self.button(row,'Restore UI',lambda:self.mutate('ui',True))
+        row=ttk.Frame(opt);row.pack(fill='x',pady=4);ttk.Combobox(row,textvariable=self.package,values=sorted(APPROVED),state='readonly',width=39).pack(side='left');self.button(row,'Disable approved',lambda:self.mutate('packages'));self.button(row,'Restore packages',lambda:self.mutate('packages',True));self.button(row,'0.5x UI',lambda:self.mutate('ui'));self.button(row,'0x UI',lambda:self.mutate('ui',ui_target='0'));self.button(row,'Restore UI',lambda:self.mutate('ui',True))
         row=ttk.Frame(opt);row.pack(fill='x');ttk.Combobox(row,textvariable=self.art,values=ART_TARGETS,state='readonly',width=27).pack(side='left');self.button(row,'ART plan only',self.art_plan);ttk.Combobox(row,textvariable=self.vendor_pkg,values=OBSERVE,state='readonly',width=25).pack(side='left');self.button(row,'Vendor runtime',self.vendor_runtime)
         row=ttk.Frame(opt);row.pack(fill='x',pady=4);self.button(row,'GBA counter trial',self.gba_trial);self.button(row,'Compare GBA trials',self.gba_compare);self.button(row,'Export config experiment',self.config_experiment);self.button(row,'Vendor evidence',lambda:self.run_device(vendor_evidence))
         ttk.Label(frame,text='Preserve legacy journals. Do not run concurrent CLI mutation sessions.').pack(anchor='w')
@@ -140,15 +140,17 @@ class App:
         self.run_device(lambda a:removal_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'remove',packages,advanced))
     def oem_check(self):
         p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
-    def mutate(self,kind,restore=False):
+    def mutate(self,kind,restore=False,ui_target='0.5'):
         if self.busy:return
-        p=self.oem.get() if kind=='oem' else self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else 'animations'
+        p=self.oem.get() if kind=='oem' else self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else ('animations '+ui_target+'x')
         mode=self.mode.get()
         action='Restore recorded '+kind if restore else 'Apply '+kind+' '+p+(' '+mode if kind=='game' else '')
         if kind=='oem' and not restore:
             action += '\n'+CANDIDATES[p]+'\nThis is experimental, not certified safe. Review candidate evidence first.'
             if p=='com.google.android.apps.photos':
                 action += '\nConfirm you do not use Google Photos on this tablet, have verified your backups, and have an alternative gallery. Disabling stops its backup and viewing functions.'
+        if kind=='ui' and not restore and ui_target=='0':
+            action += '\nAnimations off changes transition behavior, not CPU/GPU speed. Restore if any app behaves unexpectedly.'
         if not messagebox.askyesno('Explicit device authorization',action+'? Experimental, not yet physically validated. This changes tablet settings; keep recovery journal.'):return
         # Fixed private directory per installation. Existing CLI journals are not migrated.
         folder=Path.home()/'.custom-tcl';folder.mkdir(exist_ok=True)
@@ -172,7 +174,7 @@ class App:
                     if restore: restore_packages(a,j); return {'restored':True}
                     return {'changed':apply_packages(a,j,[p])}
                 if restore: restore_ui(a,j); return {'restored':True}
-                return {'changed':apply_ui(a,j)}
+                return {'changed':apply_ui(a,j,ui_target)}
         self.run_device(work)
     def run_device(self,fn):
         path=self.adb.get().strip(); self.start(lambda:fn(self.adb_factory(path)))
