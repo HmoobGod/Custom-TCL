@@ -25,7 +25,7 @@ REVIEW_ONLY = {
     'com.tcl.fmradio':'Radio app; hardware and dependencies not validated.',
 }
 ALLOWED = frozenset(RECOMMENDED + ADVANCED)
-CONFLICTS = ('quick','packages','oem','nps','contain')
+CONFLICTS = ('quick','packages','oem','nps','contain','background')
 FIRMWARE_REFUSAL_PATTERNS = (
     'user version can not delete system package',
     "failure to remove user owner's system package",

@@ -18,6 +18,7 @@ from tcl_vendor_evidence import collect as vendor_evidence
 from tcl_system import apply as apply_packages, restore as restore_packages
 from tcl_remove import RECOMMENDED, ADVANCED, catalog as removal_catalog, preview as removal_preview, operation as removal_operation
 from tcl_oem import DISABLE_CANDIDATES as CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
+from tcl_background import TARGETS as BACKGROUND_TARGETS, preview as background_preview, apply as background_apply, restore as background_restore
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
 
@@ -38,7 +39,7 @@ class App:
         self.root=root; self.adb_factory=adb_factory; self.events=queue.Queue(); self.busy=False; self.last=None
         self.adb=tk.StringVar(value=str(Path('adb.exe').resolve())); self.workload=tk.StringVar(value='Idle, screen on'); self.profile=tk.StringVar(value='Before'); self.count=tk.StringVar(value='5'); self.seconds=tk.StringVar(value='5'); self.status=tk.StringVar(value='Ready — changes require confirmation'); self.game=tk.StringVar(value=GAMES[0]); self.mode=tk.StringVar(value='performance'); self.art=tk.StringVar(value=ART_TARGETS[0]); self.vendor_pkg=tk.StringVar(value=OBSERVE[0]); self.package=tk.StringVar(value=sorted(APPROVED)[0])
         self.oem=tk.StringVar(value=next(iter(CANDIDATES)))
-        self.removal=tk.StringVar(value=RECOMMENDED[0])
+        self.removal=tk.StringVar(value=RECOMMENDED[0]); self.background=tk.StringVar(value=BACKGROUND_TARGETS[0])
         root.title('Custom-TCL | Performance Workbench'); root.geometry('1050x800'); root.minsize(690,500)
         frame=ttk.Frame(root,padding=16); frame.pack(fill='both',expand=True)
         ttk.Label(frame,text='Custom-TCL Performance Workbench',font=('Segoe UI',18,'bold')).pack(anchor='w')
@@ -55,6 +56,8 @@ class App:
         ttk.Combobox(remove_row,textvariable=self.removal,values=RECOMMENDED+ADVANCED,state='readonly',width=31).pack(side='left');self.button(remove_row,'Remove selected',self.remove_apps)
         oem=ttk.LabelFrame(frame,text='Optional app / manufacturer trials — one package at a time',padding=6);oem.pack(fill='x',pady=4)
         ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore selected',lambda:self.mutate('oem',True));self.button(oem,'Restore all',lambda:self.mutate('oem',True,True))
+        bg=ttk.LabelFrame(frame,text='Optional background restriction — keep app installed',padding=6);bg.pack(fill='x',pady=4)
+        ttk.Combobox(bg,textvariable=self.background,values=BACKGROUND_TARGETS,state='readonly',width=30).pack(side='left');self.button(bg,'Check background',self.background_check);self.button(bg,'Restrict background',lambda:self.mutate('background'));self.button(bg,'Restore background',lambda:self.mutate('background',True))
         controls=ttk.LabelFrame(frame,text='Benchmark — repeat identical workload before / after',padding=8); controls.pack(fill='x')
         for i,(label,var,width) in enumerate([('Workload',self.workload,32),('Profile',self.profile,18),('Samples',self.count,5),('Seconds',self.seconds,5)]):
             ttk.Label(controls,text=label).grid(row=0,column=i,sticky='w'); ttk.Entry(controls,textvariable=var,width=width).grid(row=1,column=i,sticky='ew',padx=(0,8)); controls.columnconfigure(i,weight=1 if i<2 else 0)
@@ -138,13 +141,17 @@ class App:
         if advanced and not messagebox.askyesno('Advanced removal','Do you not need this app, and have you successfully disabled, tested normal device functionality, and restored this exact package? Its dependencies are not certified safe.'):return
         if not messagebox.askyesno('Removal authorization','Restore all apps recorded by this removal ledger?' if restore else 'Remove from Android user 0 with data retention (not firmware deletion):\n'+ '\n'.join(packages)+'\nReview eligibility first; install-existing is intended recovery, not a full backup. Proceed?'):return
         self.run_device(lambda a:removal_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'remove',packages,advanced))
+    def background_check(self):
+        p=self.background.get();self.run_device(lambda a:background_preview(a,p))
     def oem_check(self):
         p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
     def mutate(self,kind,restore=False,restore_all=False):
         if self.busy:return
-        p=self.oem.get() if kind=='oem' else self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else 'animations'
+        p=self.background.get() if kind=='background' else self.oem.get() if kind=='oem' else self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else 'animations'
         mode=self.mode.get()
         action='Restore recorded '+kind if restore else 'Apply '+kind+' '+p+(' '+mode if kind=='game' else '')
+        if kind=='background' and not restore:
+            action+='\nConfirm no pending uploads, sync, navigation, location sharing or offline-map downloads; background jobs and alerts may be delayed. Do not use during active navigation. Restore effective allow mode only, not missed work.'
         if kind=='oem' and restore:
             action='Restore ALL recorded optional apps' if restore_all else 'Restore only '+p
         if kind=='oem' and not restore:
@@ -158,11 +165,15 @@ class App:
         def work(a):
             from tcl_ui import lock
             with lock(folder/'TCL-gui-operation.json'):
-                if kind in ('quick','packages','oem','nps') and (folder/'TCL-remove-restore.json').exists():raise RuntimeError('Restore removal batch first')
+                if kind in ('quick','packages','oem','nps','background') and (folder/'TCL-remove-restore.json').exists():raise RuntimeError('Restore removal batch first')
                 if kind=='quick':
                     if any((folder/('TCL-'+k+'-restore.json')).exists() for k in ('ui','packages')): raise RuntimeError('Restore separate GUI UI/package profiles before quick optimize/undo')
                     return restore_quick(a,j) if restore else apply_quick(a,j)
+                if kind=='background':
+                    if (folder/'TCL-contain-restore.json').exists(): raise RuntimeError('Resolve containment journal first')
+                    return background_restore(a,j) if restore else background_apply(a,j,p)
                 if kind=='oem':
+                    if (folder/'TCL-background-restore.json').exists():raise RuntimeError('Restore background restriction before optional app changes')
                     if not restore and (folder/'TCL-nps-restore.json').exists():raise RuntimeError('Restore NPS restriction before OEM trial')
                     return oem_restore(a,j,None if restore_all else p) if restore else oem_apply(a,j,p)
                 if kind=='nps':

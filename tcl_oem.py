@@ -21,6 +21,8 @@ DISABLE_ONLY = {
     'com.google.android.apps.photos': 'Google Photos: only if backup, photo viewing and editing are not needed on this tablet; verify alternative gallery and backups first.',
 }
 DISABLE_CANDIDATES = {**CANDIDATES, **DISABLE_ONLY}
+# Updated Maps is eligible for disable checks only; removal keeps its separate factory gate.
+UPDATED_OPTIONAL = frozenset(DISABLE_ONLY) | {'com.google.android.apps.maps'}
 
 def check_package(package):
     if package not in DISABLE_CANDIDATES: raise ValueError('Not an individually reviewed OEM candidate')
@@ -40,7 +42,7 @@ def identity(adb, package):
     # Scan ALL records for critical/shared flags before narrowing.
     if re.search(r'\b(?:PERSISTENT|PRIVILEGED|REQUIRED_FOR_SYSTEM_USER|APEX)\b',dump) or any(v not in ('null','0') for v in re.findall(r'\bsharedUser(?:Id)?\s*=\s*(\S+)',dump)):
         raise RuntimeError('Critical or shared package; preserve')
-    if package in DISABLE_ONLY:
+    if package in UPDATED_OPTIONAL:
         sections=re.split(r'^[ \t]*Hidden system packages:[ \t]*$',dump,flags=re.M)
         if len(sections)>2: raise RuntimeError('Ambiguous hidden factory records')
         if len(sections)==2:
@@ -60,7 +62,7 @@ def identity(adb, package):
     versions=re.findall(r'^\s*versionCode=(\d+)(?:\s.*)?$',dump,re.M)
     paths=re.findall(r'^\s*codePath=(\S+)\s*$',dump,re.M)
     if len(versions)!=1 or len(paths)!=1: raise RuntimeError('Package version/path unavailable')
-    if package in DISABLE_ONLY:
+    if package in UPDATED_OPTIONAL:
         if not re.fullmatch(r'/(?:data/app|product/app|system/app|system_ext/app|vendor/app|odm/app)/[A-Za-z0-9_.+~=/-]+',paths[0]) or '..' in paths[0].split('/'):
             raise RuntimeError('Unrecognized optional app path')
         if not all('SYSTEM' in f.split() for f in flags): raise RuntimeError('Optional factory app not established')
@@ -81,7 +83,7 @@ def check_policy(policy, package):
         raise RuntimeError('Device policy evidence unavailable')
     if package not in policy:
         return  # Existing conservative package-reference check, unchanged.
-    if package not in DISABLE_ONLY:
+    if package not in UPDATED_OPTIONAL:
         raise RuntimeError('Package involved in device policy')
     lines=policy.lstrip('\ufeff').splitlines()
     lines=[line.rstrip() for line in lines if line.strip()]
