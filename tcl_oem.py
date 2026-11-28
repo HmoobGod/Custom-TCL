@@ -9,6 +9,8 @@ CANDIDATES = {
     'com.tct.retaildemo': 'Retail demo candidate; never disable on demo/provisioning devices.',
     'com.tct.smart.nps': 'Feedback candidate; exact role and dependencies not proven.',
     'com.tct.onetouchbooster': 'Booster candidate; may affect vendor optimization behavior.',
+    'com.tct.smart.switchphone': 'Possible device migration app; only if not needed, setup complete and disable/use/restore validated.',
+    'com.google.android.apps.maps': 'Google Maps navigation app; only if not needed, alternative navigation confirmed and disable/use/restore validated.',
 }
 
 def check_package(package):

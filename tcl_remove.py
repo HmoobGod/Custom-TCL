@@ -3,6 +3,8 @@ No arbitrary package admission, updated APK removal, data clearing or partition 
 """
 import argparse
 import json
+import os
+from uuid import uuid4
 import re
 from pathlib import Path
 from tcl_ui import ADB, lock, save
@@ -16,9 +18,11 @@ ADVANCED = tuple(CANDIDATES)
 REVIEW_ONLY = {
     'com.google.android.apps.photos':'Photo viewing/backup; owner use unknown.',
     'com.google.android.googlequicksearchbox':'Search, assistant and launcher integrations.',
-    'com.tct.smart.switchphone':'Possible migration utility; dependencies unknown.',
     'com.tct.iris':'Manufacturer role unknown.',
     'com.smartmanager.cleanup':'Cleanup/manager role and dependencies unknown.',
+    'com.google.android.apps.docs':'Google Drive; preserve if used for project files or offline documents.',
+    'com.google.android.feedback':'Feedback mechanism; exact system dependencies unknown.',
+    'com.tcl.fmradio':'Radio app; hardware and dependencies not validated.',
 }
 ALLOWED = frozenset(RECOMMENDED + ADVANCED)
 CONFLICTS = ('quick','packages','oem','nps')
@@ -76,7 +80,7 @@ def catalog(adb):
     for p in RECOMMENDED+ADVANCED:
         try:
             pin,installed,state=inspect(adb,p)
-            results[p]={'category':'recommended' if p in RECOMMENDED else 'advanced; successful disable trial required','installed':installed,'enabled':state,'factory_candidate':True}
+            results[p]={'category':'recommended' if p in RECOMMENDED else 'advanced; explicit unused-app and successful disable trial confirmation required','installed':installed,'enabled':state,'factory_candidate':True}
         except Exception as e: results[p]={'factory_candidate':False,'reason':str(e)}
     raw=adb.run('shell','pm','list','packages','--user','0')
     present=set(re.findall(r'^package:([A-Za-z0-9_.]+)\s*$',raw,re.M))
@@ -84,12 +88,49 @@ def catalog(adb):
     if adb.identity()!=ident:raise RuntimeError('Device changed')
     return results
 
+def read_journal(adb,journal):
+    d=json.loads(journal.read_text(encoding='utf-8'))
+    if not isinstance(d,dict) or set(d)!={'schema','device','packages'} or d['schema'] not in ('remove-1','remove-2') or d['device']!=adb.identity() or not isinstance(d['packages'],dict):raise RuntimeError('Invalid journal/device')
+    rows=d['packages']
+    if d['schema']=='remove-1':select(list(rows),advanced=any(p in ADVANCED for p in rows))
+    else:
+        if not rows:raise RuntimeError('Empty removal ledger')
+        for p in rows:select([p],advanced=p in ADVANCED)
+    for row in rows.values():
+        if not isinstance(row,dict) or set(row)!={'pin','original'} or type(row['original']) is not int or row['original'] not in (0,1,3):raise RuntimeError('Invalid journal row')
+    return d
+
+
+def extend_journal(journal,data):
+    # A crash before replacement leaves the original journal intact; after it,
+    # the combined original states are durable before any further device write.
+    tmp=journal.with_name(journal.name+'.pending.'+uuid4().hex)
+    try:
+        save(tmp,data)
+        os.replace(tmp,journal)
+        if os.name!='nt':
+            fd=os.open(str(journal.parent),os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+    finally:
+        if tmp.exists():tmp.unlink()
+
+
 def apply(adb,journal,packages,advanced=False):
     with lock(journal):
-        if journal.exists():raise RuntimeError('Restore current removal batch first')
+        old=read_journal(adb,journal) if journal.exists() else None
+        if old:
+            # Never stack over a partial failure or an external reinstallation.
+            # First restore the original ledger in that case.
+            for p,row in old['packages'].items():
+                pin,installed,_=inspect(adb,p)
+                if installed or pin!=row['pin']:raise RuntimeError('Previous removal incomplete or changed; restore recorded apps first')
         info=preview(adb,packages,advanced); rows=info['packages']; dev=info['device']
         if not rows:return {'changed':False}
-        save(journal,{'schema':'remove-1','device':dev,'packages':rows})
+        if old:
+            if old['device']!=dev or set(rows)&set(old['packages']):raise RuntimeError('Existing removal ledger conflict')
+            extend_journal(journal,{'schema':'remove-2','device':dev,'packages':{**old['packages'],**rows}})
+        else:save(journal,{'schema':'remove-1','device':dev,'packages':rows})
         if preview(adb,packages,advanced)!=info:raise RuntimeError('Preview changed; journal retained')
         for p,row in rows.items():
             if adb.identity()!=dev or inspect(adb,p)!=(row['pin'],True,row['original']):raise RuntimeError('State changed; journal retained')
@@ -97,13 +138,12 @@ def apply(adb,journal,packages,advanced=False):
             if out!='Success':raise RuntimeError('Uninstall not confirmed; journal retained')
             pin,installed,_=inspect(adb,p)
             if adb.identity()!=dev or pin!=row['pin'] or installed:raise RuntimeError('Removal readback failed; journal retained')
-        return {'changed':True,'removed':list(rows),'note':'Removed from user 0, requested data retention; firmware APK remains.'}
+        return {'changed':True,'removed':list(rows),'total_recorded':len(rows)+(len(old['packages']) if old else 0),'note':'Removed from user 0, requested data retention; firmware APK remains.'}
+
 
 def restore(adb,journal):
     with lock(journal):
-        d=json.loads(journal.read_text(encoding='utf-8'))
-        if not isinstance(d,dict) or set(d)!={'schema','device','packages'} or d['schema']!='remove-1' or d['device']!=adb.identity() or not isinstance(d['packages'],dict):raise RuntimeError('Invalid journal/device')
-        rows=d['packages'];select(list(rows),advanced=any(p in ADVANCED for p in rows))
+        d=read_journal(adb,journal);rows=d['packages']
         # Validate all rows before any write. An install-existing may reset enabled state to default.
         for p,row in rows.items():
             if not isinstance(row,dict) or set(row)!={'pin','original'} or type(row['original']) is not int or row['original'] not in (0,1,3):raise RuntimeError('Invalid journal row')
@@ -124,6 +164,7 @@ def restore(adb,journal):
         return {'restored':True,'archive':archive(journal)}
 
 def operation(adb,folder,action,packages=(),advanced=False):
+    if action not in ('remove','restore'):raise ValueError('Unknown removal operation')
     folder=Path(folder);folder.mkdir(exist_ok=True)
     j=folder/'TCL-remove-restore.json'
     with lock(folder/'TCL-gui-operation.json'):

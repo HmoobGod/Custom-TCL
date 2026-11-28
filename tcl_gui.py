@@ -135,8 +135,8 @@ class App:
         if self.busy:return
         packages=RECOMMENDED if recommended else (self.removal.get(),)
         advanced=not restore and any(p in ADVANCED for p in packages)
-        if advanced and not messagebox.askyesno('Advanced removal','Have you successfully disabled, tested normal device functionality, and restored this exact OEM package? Its dependencies are not certified safe.'):return
-        if not messagebox.askyesno('Removal authorization','Restore last removed batch?' if restore else 'Remove from Android user 0 with data retention (not firmware deletion):\n'+ '\n'.join(packages)+'\nReview eligibility first; install-existing is intended recovery, not a full backup. Proceed?'):return
+        if advanced and not messagebox.askyesno('Advanced removal','Do you not need this app, and have you successfully disabled, tested normal device functionality, and restored this exact package? Its dependencies are not certified safe.'):return
+        if not messagebox.askyesno('Removal authorization','Restore all apps recorded by this removal ledger?' if restore else 'Remove from Android user 0 with data retention (not firmware deletion):\n'+ '\n'.join(packages)+'\nReview eligibility first; install-existing is intended recovery, not a full backup. Proceed?'):return
         self.run_device(lambda a:removal_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'remove',packages,advanced))
     def oem_check(self):
         p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
