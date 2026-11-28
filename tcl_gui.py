@@ -5,7 +5,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
-from tcl_ui import ADB, preview
+from tcl_ui import ADB, FIRMWARE, preview
 from tcl_system import APPROVED, OBSERVE, package_state, sample
 from tcl_gemini_diag import run_full_diagnostics, default_adb_runner
 from tcl_benchmark import collect, compare, load, save_report
@@ -17,9 +17,10 @@ from tcl_gba_bench import compare as gba_compare
 from tcl_vendor_evidence import collect as vendor_evidence
 from tcl_system import apply as apply_packages, restore as restore_packages
 from tcl_remove import RECOMMENDED, ADVANCED, catalog as removal_catalog, preview as removal_preview, operation as removal_operation
-from tcl_oem import DISABLE_CANDIDATES as CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
+from tcl_oem import DISABLE_CANDIDATES as CANDIDATES, UPDATED_OPTIONAL, read_ledger, preview as oem_preview, apply as oem_apply, restore as oem_restore
 from tcl_background import TARGETS as BACKGROUND_TARGETS, preview as background_preview, apply as background_apply, restore as background_restore
 from tcl_ota import ReadOnlyOTA, capture as ota_capture
+from tcl_8rem import ExactReadOnly, ScopedOTA, migrate_optional
 from tcl_mtk_perf import DOWNSCALES, probe_mt8786, preview_gpu_intervention, gpu_operation
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
@@ -45,11 +46,11 @@ class App:
         root.title('Custom-TCL | Performance Workbench'); root.geometry('1050x860'); root.minsize(690,500)
         frame=ttk.Frame(root,padding=16); frame.pack(fill='both',expand=True)
         ttk.Label(frame,text='Custom-TCL Performance Workbench',font=('Segoe UI',18,'bold')).pack(anchor='w')
-        ttk.Label(frame,text='8188X • 8REI profiles / 8REM read-only OTA review').pack(anchor='w',pady=(0,12))
+        ttk.Label(frame,text='8188X • 8REI / scoped 8REM optional-app, background and UI profiles').pack(anchor='w',pady=(0,12))
         row=ttk.Frame(frame); row.pack(fill='x'); ttk.Label(row,text='ADB executable').pack(side='left'); ttk.Entry(row,textvariable=self.adb).pack(side='left',fill='x',expand=True,padx=8); ttk.Button(row,text='Browse',command=self.browse).pack(side='left')
         bar=ttk.Frame(frame); bar.pack(fill='x',pady=10); self.buttons=[]
         self.button(bar,'Detect / preview',lambda:self.run_device(overview)); self.button(bar,'Performance sample',lambda:self.run_device(lambda a:sample(a,5))); self.button(bar,'ART / vendor / GPU',lambda:self.run_device(self.vendor)); self.button(bar,'MT8786 probe',lambda:self.run_device(probe_mt8786))
-        ota=ttk.Frame(frame);ota.pack(fill='x');self.button(ota,'8REM compatibility / recovery check',self.ota_check)
+        ota=ttk.Frame(frame);ota.pack(fill='x');self.button(ota,'8REM compatibility / recovery check',self.ota_check);self.button(ota,'Migrate optional journal',self.ota_migrate)
         quick=ttk.LabelFrame(frame,text='Tablet optimization — preview first',padding=6);quick.pack(fill='x',pady=4)
         self.button(quick,'Quick preview',lambda:self.run_device(quick_preview));self.button(quick,'Quick optimize',lambda:self.mutate('quick'));self.button(quick,'Undo quick',lambda:self.mutate('quick',True));self.button(quick,'NPS eligibility',lambda:self.run_device(nps_probe));self.button(quick,'Restrict NPS',lambda:self.mutate('nps'));self.button(quick,'Restore NPS',lambda:self.mutate('nps',True))
         removal=ttk.LabelFrame(frame,text='Remove unwanted factory apps — user 0, retain data',padding=6);removal.pack(fill='x',pady=4)
@@ -87,6 +88,13 @@ class App:
     def ota_check(self):
         path=self.adb.get().strip();game=self.game.get();art=self.art.get()
         self.start(lambda:ota_capture(ReadOnlyOTA(path),Path.home()/'.custom-tcl',game,art))
+    def ota_migrate(self):
+        if self.busy:return
+        if not messagebox.askyesno("8REM recovery migration","Back up and rebind the existing optional-app recovery journal to verified 8REM? No tablet writes; disabled apps stay disabled."):return
+        path=self.adb.get().strip(); self.start(lambda:migrate_optional(ExactReadOnly(path),Path.home()/'.custom-tcl'))
+    def scoped_device(self,fn):
+        path=self.adb.get().strip()
+        self.start(lambda:fn(ScopedOTA(path)))
     def vendor(self,a):
         # Existing collector gets an explicitly pinned runner; never call its CLI.
         a.identity()
@@ -150,7 +158,7 @@ class App:
         if not messagebox.askyesno('Removal authorization','Restore all apps recorded by this removal ledger?' if restore else 'Remove from Android user 0 with data retention (not firmware deletion):\n'+ '\n'.join(packages)+'\nReview eligibility first; install-existing is intended recovery, not a full backup. Proceed?'):return
         self.run_device(lambda a:removal_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'remove',packages,advanced))
     def background_check(self):
-        p=self.background.get();self.run_device(lambda a:background_preview(a,p))
+        p=self.background.get();self.scoped_device(lambda a:background_preview(a,p))
     def gpu_preview(self):
         p=self.game.get();d=self.downscale.get();self.run_device(lambda a:preview_gpu_intervention(a,p,d))
     def mtk_gpu(self,restore=False):
@@ -160,7 +168,7 @@ class App:
         if not messagebox.askyesno('MT8786 GPU intervention',msg):return
         self.run_device(lambda a:gpu_operation(a,Path.home()/'.custom-tcl','restore' if restore else 'apply',p,d))
     def oem_check(self):
-        p=self.oem.get();self.run_device(lambda a:oem_preview(a,p))
+        p=self.oem.get();(self.scoped_device if p in ('com.google.android.apps.photos','com.google.android.apps.docs','com.google.android.apps.maps') else self.run_device)(lambda a:oem_preview(a,p))
     def mutate(self,kind,restore=False,restore_all=False):
         if self.busy:return
         p=self.background.get() if kind=='background' else self.oem.get() if kind=='oem' else self.game.get() if kind=='game' else self.package.get() if kind=='packages' else 'TCL NPS background only' if kind=='nps' else 'four approved apps + 0.5x animations' if kind=='quick' else 'animations'
@@ -189,6 +197,7 @@ class App:
                     if (folder/'TCL-contain-restore.json').exists(): raise RuntimeError('Resolve containment journal first')
                     return background_restore(a,j) if restore else background_apply(a,j,p)
                 if kind=='oem':
+                    if restore_all and a.identity()['firmware']!=FIRMWARE and not set(read_ledger(a,j)['packages'])<=UPDATED_OPTIONAL:raise RuntimeError('Unreviewed 8REM journal packages')
                     if (folder/'TCL-background-restore.json').exists():raise RuntimeError('Restore background restriction before optional app changes')
                     if not restore and (folder/'TCL-nps-restore.json').exists():raise RuntimeError('Restore NPS restriction before OEM trial')
                     return oem_restore(a,j,None if restore_all else p) if restore else oem_apply(a,j,p)
@@ -204,7 +213,11 @@ class App:
                     return {'changed':apply_packages(a,j,[p])}
                 if restore: restore_ui(a,j); return {'restored':True}
                 return {'changed':apply_ui(a,j)}
-        self.run_device(work)
+        # Legacy manufacturer operations retain the 8REI-only adapter. Restore all
+        # uses scoped adapter on 8REM; non-Google rows are refused before writes.
+        if kind in ('background','ui') or (kind=='oem' and (restore_all or p in ('com.google.android.apps.photos','com.google.android.apps.docs','com.google.android.apps.maps'))):
+            self.scoped_device(work)
+        else:self.run_device(work)
     def run_device(self,fn):
         path=self.adb.get().strip(); self.start(lambda:fn(self.adb_factory(path)))
     def capture(self):
