@@ -292,7 +292,7 @@ def parse_dumpsys_package(pkg: str, raw_output: str) -> PackageDependencyInfo:
     version_m = re.search(r"versionName=([^\s]+)", raw_output)
     code_m = re.search(r"codePath=([^\s]+)", raw_output)
     shared_m = re.search(r"sharedUser=SharedUserSetting\{[^\s]+\s+([^/\}]+)", raw_output)
-    rows = re.findall(r"^\s*User 0:\s+([^\r\n]+)", raw_output, re.M)
+    rows = re.findall(r"^[ \t]*User 0:[ \t]+([^ \t\r\n][^\r\n]*)", raw_output, re.M)
     row = rows[0] if len(rows) == 1 else ""
     installed_m = re.search(r"\binstalled=(true|false)\b", row)
     enabled_m = re.search(r"\benabled=([0-4])\b", row)

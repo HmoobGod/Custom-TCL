@@ -44,16 +44,20 @@ def inspect(adb,p):
     if len({k for k,u in pairs})!=len(pairs) or len(uids)!=1 or not 10000<=uids[0]<=19999 or sum(u==uids[0] for k,u in pairs)!=1:
         raise RuntimeError('Missing or shared/non-app UID')
     dump=adb.run('shell','dumpsys','package',p)
+    # An updated system app may have a second, hidden factory package record.
+    # Do not select its factory record or silently uninstall the update.
+    if re.search(r'^[ \t]*Hidden system packages:[ \t]*$',dump,re.M) and re.search(r'\bUPDATED_SYSTEM_APP\b',dump):
+        raise RuntimeError('Updated system app; preserve')
     if len(re.findall(r'^\s*Package \['+re.escape(p)+r'\]\s*\(',dump,re.M))!=1: raise RuntimeError('Ambiguous package header')
     flags=re.findall(r'^\s*(?:pkgFlags|flags)=\[([^\]\r\n]*)\]\s*$',dump,re.M)
-    private=re.findall(r'^\s*(?:privateFlags|pkgPrivateFlags)=\[([^\]\r\n]*)\]\s*$',dump,re.M)
+    private=re.findall(r'^\s*(?:privateFlags|privatePkgFlags|pkgPrivateFlags)=\[([^\]\r\n]*)\]\s*$',dump,re.M)
     if not flags or not private or not all('SYSTEM' in x.split() for x in flags): raise RuntimeError('Factory system app not established')
     if re.search(r'\b(?:UPDATED_SYSTEM_APP|PERSISTENT|PRIVILEGED|REQUIRED_FOR_SYSTEM_USER|APEX)\b',dump) or any(x not in ('null','0') for x in re.findall(r'\bsharedUser(?:Id)?\s*=\s*(\S+)',dump)):
         raise RuntimeError('Updated/critical/shared package; preserve')
     paths=re.findall(r'^\s*codePath=(\S+)\s*$',dump,re.M); versions=re.findall(r'^\s*versionCode=(\d+)(?:\s.*)?$',dump,re.M)
     if len(paths)!=1 or len(versions)!=1 or not re.fullmatch(r'/(?:system|system_ext|product|vendor|odm)/(?:app)/[A-Za-z0-9_.+/-]+',paths[0]) or '..' in paths[0].split('/'):
         raise RuntimeError('Recoverable factory app path/version not established')
-    user=re.findall(r'^\s*User 0:\s+([^\r\n]+)',dump,re.M)
+    user=re.findall(r'^[ \t]*User 0:[ \t]+([^ \t\r\n][^\r\n]*)',dump,re.M)
     if len(user)!=1: raise RuntimeError('Ambiguous primary user state')
     installed=re.findall(r'\binstalled=(true|false)\b',user[0]); enabled=re.findall(r'\benabled=([0-4])\b',user[0])
     if len(installed)!=1 or len(enabled)!=1 or int(enabled[0]) not in (0,1,3): raise RuntimeError('Unexpected user state')
