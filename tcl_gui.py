@@ -17,7 +17,7 @@ from tcl_gba_bench import compare as gba_compare
 from tcl_vendor_evidence import collect as vendor_evidence
 from tcl_system import apply as apply_packages, restore as restore_packages
 from tcl_remove import RECOMMENDED, ADVANCED, catalog as removal_catalog, preview as removal_preview, operation as removal_operation
-from tcl_oem import CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
+from tcl_oem import DISABLE_CANDIDATES as CANDIDATES, preview as oem_preview, apply as oem_apply, restore as oem_restore
 from tcl_optimize import quick_preview, apply_quick, restore_quick, nps_probe, apply_nps, restore_nps
 
 
@@ -53,7 +53,7 @@ class App:
         self.button(remove_row,'Removal list',lambda:self.run_device(removal_catalog));self.button(remove_row,'Remove recommended',lambda:self.remove_apps(True));self.button(remove_row,'Restore removed',lambda:self.remove_apps(restore=True))
         remove_row=ttk.Frame(removal);remove_row.pack(fill='x',pady=3)
         ttk.Combobox(remove_row,textvariable=self.removal,values=RECOMMENDED+ADVANCED,state='readonly',width=31).pack(side='left');self.button(remove_row,'Remove selected',self.remove_apps)
-        oem=ttk.LabelFrame(frame,text='Manufacturer experiments — one package at a time',padding=6);oem.pack(fill='x',pady=4)
+        oem=ttk.LabelFrame(frame,text='Optional app / manufacturer trials — one package at a time',padding=6);oem.pack(fill='x',pady=4)
         ttk.Combobox(oem,textvariable=self.oem,values=tuple(CANDIDATES),state='readonly',width=30).pack(side='left');self.button(oem,'Check candidate',self.oem_check);self.button(oem,'Disable candidate',lambda:self.mutate('oem'));self.button(oem,'Restore OEM',lambda:self.mutate('oem',True))
         controls=ttk.LabelFrame(frame,text='Benchmark — repeat identical workload before / after',padding=8); controls.pack(fill='x')
         for i,(label,var,width) in enumerate([('Workload',self.workload,32),('Profile',self.profile,18),('Samples',self.count,5),('Seconds',self.seconds,5)]):
@@ -147,6 +147,8 @@ class App:
         action='Restore recorded '+kind if restore else 'Apply '+kind+' '+p+(' '+mode if kind=='game' else '')
         if kind=='oem' and not restore:
             action += '\n'+CANDIDATES[p]+'\nThis is experimental, not certified safe. Review candidate evidence first.'
+            if p=='com.google.android.apps.photos':
+                action += '\nConfirm you do not use Google Photos on this tablet, have verified your backups, and have an alternative gallery. Disabling stops its backup and viewing functions.'
         if not messagebox.askyesno('Explicit device authorization',action+'? Experimental, not yet physically validated. This changes tablet settings; keep recovery journal.'):return
         # Fixed private directory per installation. Existing CLI journals are not migrated.
         folder=Path.home()/'.custom-tcl';folder.mkdir(exist_ok=True)

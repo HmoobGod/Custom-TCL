@@ -13,8 +13,14 @@ CANDIDATES = {
     'com.google.android.apps.maps': 'Google Maps navigation app; only if not needed, alternative navigation confirmed and disable/use/restore validated.',
 }
 
+# Disable-only optional apps must never enter the removal allowlist.
+DISABLE_ONLY = {
+    'com.google.android.apps.photos': 'Google Photos: only if backup, photo viewing and editing are not needed on this tablet; verify alternative gallery and backups first.',
+}
+DISABLE_CANDIDATES = {**CANDIDATES, **DISABLE_ONLY}
+
 def check_package(package):
-    if package not in CANDIDATES: raise ValueError('Not an individually reviewed OEM candidate')
+    if package not in DISABLE_CANDIDATES: raise ValueError('Not an individually reviewed OEM candidate')
 
 def identity(adb, package):
     check_package(package)
@@ -26,6 +32,18 @@ def identity(adb, package):
     matches=[u for p,u in pairs if p==package]
     if len(matches)!=1 or not 10000<=matches[0]<=19999 or sum(u==matches[0] for p,u in pairs)!=1: raise RuntimeError('Not a unique ordinary app UID')
     dump=adb.run('shell','dumpsys','package',package)
+    # An updated app may have a hidden factory record. For the explicitly
+    # disable-only app, pin the active record, never the hidden factory APK.
+    # Scan ALL records for critical/shared flags before narrowing.
+    if re.search(r'\b(?:PERSISTENT|PRIVILEGED|REQUIRED_FOR_SYSTEM_USER|APEX)\b',dump) or any(v not in ('null','0') for v in re.findall(r'\bsharedUser(?:Id)?\s*=\s*(\S+)',dump)):
+        raise RuntimeError('Critical or shared package; preserve')
+    if package in DISABLE_ONLY:
+        sections=re.split(r'^[ \t]*Hidden system packages:[ \t]*$',dump,flags=re.M)
+        if len(sections)>2: raise RuntimeError('Ambiguous hidden factory records')
+        if len(sections)==2:
+            if not re.search(r'\bUPDATED_SYSTEM_APP\b',sections[0]) or len(re.findall(r'^[ \t]*Package \['+re.escape(package)+r'\][ \t]*\(',sections[1],re.M))!=1:
+                raise RuntimeError('Unrecognized updated package evidence')
+            dump=sections[0]
     if len(re.findall(r'^\s*Package \['+re.escape(package)+r'\]\s*\(',dump,re.M))!=1: raise RuntimeError('Package header unavailable')
     if re.search(r'\b(?:PERSISTENT|PRIVILEGED|REQUIRED_FOR_SYSTEM_USER)\b',dump) or any(v not in ('null','0') for v in re.findall(r'\bsharedUser(?:Id)?\s*=\s*(\S+)',dump)): raise RuntimeError('Critical or shared package; preserve')
     flags=re.findall(r'^\s*(?:pkgFlags|flags)=\[([^\]\r\n]*)\]\s*$',dump,re.M)
@@ -39,6 +57,15 @@ def identity(adb, package):
     versions=re.findall(r'^\s*versionCode=(\d+)(?:\s.*)?$',dump,re.M)
     paths=re.findall(r'^\s*codePath=(\S+)\s*$',dump,re.M)
     if len(versions)!=1 or len(paths)!=1: raise RuntimeError('Package version/path unavailable')
+    if package in DISABLE_ONLY:
+        if not re.fullmatch(r'/(?:data/app|product/app|system/app|system_ext/app|vendor/app|odm/app)/[A-Za-z0-9_.+~=/-]+',paths[0]) or '..' in paths[0].split('/'):
+            raise RuntimeError('Unrecognized optional app path')
+        if not all('SYSTEM' in f.split() for f in flags): raise RuntimeError('Optional factory app not established')
+        updated=all('UPDATED_SYSTEM_APP' in f.split() for f in flags)
+        if updated != paths[0].startswith('/data/app/') or updated != (len(sections)==2):
+            raise RuntimeError('Optional app update identity inconsistent')
+        if re.findall(r'\bhidden=(true|false)\b',rows[0])!=['false'] or re.findall(r'\bsuspended=(true|false)\b',rows[0])!=['false']:
+            raise RuntimeError('Optional app hidden/suspended state unknown or changed')
     return {'uid':matches[0],'version':versions[0],'path':paths[0]},int(state[0])
 
 def preview(adb,package):
@@ -50,7 +77,7 @@ def preview(adb,package):
     policy=adb.run('shell','dumpsys','device_policy')
     if not re.search(r'Device Policy Manager|DevicePolicyManager',policy,re.I) or re.search(r'permission denial|permission denied|error:',policy,re.I) or package in policy: raise RuntimeError('Device policy evidence unavailable or package involved')
     if adb.identity()!=ident: raise RuntimeError('Device changed')
-    return {'device':ident,'package':package,'pin':pin,'original':state,'warning':CANDIDATES[package]+' Live checks are partial, not proof of safety.'}
+    return {'device':ident,'package':package,'pin':pin,'original':state,'warning':DISABLE_CANDIDATES[package]+' Live checks are partial, not proof of safety.'}
 
 def set_state(adb,p,state):
     check_package(p)
