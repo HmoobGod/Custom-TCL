@@ -22,7 +22,7 @@ def package_state(adb, package):
     if package not in APPROVED and package not in OBSERVE:
         raise ValueError('Package outside reviewed list')
     dump = adb.run('shell', 'dumpsys', 'package', package)
-    rows = re.findall(r'^\s*User 0:\s+([^\r\n]+)', dump, re.M)
+    rows = re.findall(r'^[ \t]*User 0:[ \t]+([^ \t\r\n][^\r\n]*)', dump, re.M)
     if len(rows) != 1:
         raise RuntimeError('Missing or ambiguous package state')
     installed = re.findall(r'\binstalled=(true|false)\b', rows[0])
