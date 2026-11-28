@@ -25,7 +25,27 @@ REVIEW_ONLY = {
     'com.tcl.fmradio':'Radio app; hardware and dependencies not validated.',
 }
 ALLOWED = frozenset(RECOMMENDED + ADVANCED)
-CONFLICTS = ('quick','packages','oem','nps')
+CONFLICTS = ('quick','packages','oem','nps','contain')
+FIRMWARE_REFUSAL_PATTERNS = (
+    'user version can not delete system package',
+    "failure to remove user owner's system package",
+)
+
+
+def is_firmware_removal_refusal(text):
+    lower = (text or '').lower()
+    return any(pattern in lower for pattern in FIRMWARE_REFUSAL_PATTERNS)
+
+
+class FirmwareRemovalBlockedError(RuntimeError):
+    def __init__(self, package, detail):
+        self.package = package
+        self.detail = (detail or '').strip()
+        super().__init__(
+            f'TCL firmware refused user-0 system package removal for {package}: {self.detail}. '
+            'Other ADB frontends hit the same restriction. Pre-write journal retained; '
+            'run Restore removed to reconcile unchanged state, or use reversible containment (tcl_contain.py).'
+        )
 
 def select(packages, advanced=False):
     if not isinstance(packages,(list,tuple)) or not packages or any(not isinstance(p,str) or p not in ALLOWED for p in packages) or len(set(packages))!=len(packages):
@@ -84,7 +104,13 @@ def catalog(adb):
     for p in RECOMMENDED+ADVANCED:
         try:
             pin,installed,state=inspect(adb,p)
-            results[p]={'category':'recommended' if p in RECOMMENDED else 'advanced; explicit unused-app and successful disable trial confirmation required','installed':installed,'enabled':state,'factory_candidate':True}
+            results[p]={
+                'category':'recommended' if p in RECOMMENDED else 'advanced; explicit unused-app and successful disable trial confirmation required',
+                'installed':installed,
+                'enabled':state,
+                'factory_candidate':True,
+                'firmware_removal_note':'Confirmed blocked on TCL 8188X/8REI user firmware (User version can not delete system package); use Firmware probe or reversible containment.',
+            }
         except Exception as e: results[p]={'factory_candidate':False,'reason':str(e)}
     raw=adb.run('shell','pm','list','packages','--user','0')
     present=set(re.findall(r'^package:([A-Za-z0-9_.]+)\s*$',raw,re.M))
@@ -138,8 +164,17 @@ def apply(adb,journal,packages,advanced=False):
         if preview(adb,packages,advanced)!=info:raise RuntimeError('Preview changed; journal retained')
         for p,row in rows.items():
             if adb.identity()!=dev or inspect(adb,p)!=(row['pin'],True,row['original']):raise RuntimeError('State changed; journal retained')
-            out=adb.run('shell','pm','uninstall','-k','--user','0','--versionCode',row['pin']['version'],p)
-            if out!='Success':raise RuntimeError('Uninstall not confirmed; journal retained')
+            try:
+                out=adb.run('shell','pm','uninstall','-k','--user','0','--versionCode',row['pin']['version'],p)
+            except Exception as exc:
+                detail=str(exc)
+                if is_firmware_removal_refusal(detail):
+                    raise FirmwareRemovalBlockedError(p, detail) from exc
+                raise
+            if out!='Success':
+                if is_firmware_removal_refusal(out):
+                    raise FirmwareRemovalBlockedError(p, out)
+                raise RuntimeError(f'Uninstall not confirmed ({out}); journal retained' if out else 'Uninstall not confirmed; journal retained')
             pin,installed,_=inspect(adb,p)
             if adb.identity()!=dev or pin!=row['pin'] or installed:raise RuntimeError('Removal readback failed; journal retained')
         return {'changed':True,'removed':list(rows),'total_recorded':len(rows)+(len(old['packages']) if old else 0),'note':'Removed from user 0, requested data retention; firmware APK remains.'}
