@@ -10,3 +10,5 @@ TCL-*.lock/
 *.restored
 *.json.lock/
 private/
+
+*diag*.json
