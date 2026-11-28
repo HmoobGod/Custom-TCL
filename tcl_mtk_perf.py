@@ -1,9 +1,15 @@
 """MT8786 read-only probe and reversible package-specific GPU overlay trial.
 Uses documented device_config game_overlay, never GameManager set/reset.
+Includes Gemini PR11 independent-review hardening:
+- Pre-journal validation of restorable original_mode in preview_gpu_intervention
+- Bounded read-only settle polling for asynchronous DeviceConfig propagation
+- Real Android 14 device_config list/get CRLF, blank-line, and unrelated-key grammar
+- Strict baseline mode-map schema validation on journal restore
 """
 import argparse
 import json
 import re
+import time
 from pathlib import Path
 
 from tcl_optimize import archive
@@ -23,6 +29,9 @@ THERMAL_LEVELS = {
     '6': 'SHUTDOWN',
 }
 SAFE_THERMAL_STATUSES = frozenset(('NONE', 'LIGHT'))
+SETTLE_ATTEMPTS = 5
+SETTLE_DELAY_SEC = 0.1
+_ADB_ERR_RE = re.compile(r'permission denial|permission denied|can.t find service|unknown command|error:|exception', re.I)
 
 
 def parse_thermal_status(raw):
@@ -88,7 +97,7 @@ def pin_game_package(adb, package):
     if len({k for k, _ in pairs}) != len(pairs):
         raise RuntimeError('Duplicate package inventory entry')
     uids = [u for k, u in pairs if k == package]
-    if len(uids) != 1 or not 10000 <= uids[0] <= 19999 or sum(u==uids[0] for _,u in pairs)!=1:
+    if len(uids) != 1 or not 10000 <= uids[0] <= 19999 or sum(u == uids[0] for _, u in pairs) != 1:
         raise RuntimeError('Target game package missing or non-app UID')
     dump = adb.run('shell', 'dumpsys', 'package', package)
     if len(re.findall(r'^\s*Package \[' + re.escape(package) + r'\]\s*\(', dump, re.M)) != 1:
@@ -102,7 +111,13 @@ def pin_game_package(adb, package):
         raise RuntimeError('Ambiguous primary user state')
     installed = re.findall(r'\binstalled=(true|false)\b', user[0])
     enabled = re.findall(r'\benabled=([0-4])\b', user[0])
-    if installed != ['true'] or len(enabled) != 1 or int(enabled[0]) not in (0, 1) or re.findall(r'\bhidden=(true|false)\b',user[0])!=['false'] or re.findall(r'\bsuspended=(true|false)\b',user[0])!=['false']:
+    if (
+        installed != ['true']
+        or len(enabled) != 1
+        or int(enabled[0]) not in (0, 1)
+        or re.findall(r'\bhidden=(true|false)\b', user[0]) != ['false']
+        or re.findall(r'\bsuspended=(true|false)\b', user[0]) != ['false']
+    ):
         raise RuntimeError('Target game package not installed or disabled')
     return {'uid': uids[0], 'version': versions[0], 'path': paths[0], 'enabled': int(enabled[0])}
 
@@ -114,66 +129,99 @@ def parse_game_config(raw, package):
     accepted. An omitted row, error, unknown field or malformed map is unknown.
     """
     game_package(package)
-    prefix=package+' interventions:'
-    lines=[line.strip() for line in raw.splitlines() if line.strip()]
-    if lines==['No interventions found for '+package] or lines==[prefix,'No intervention found for package '+package]:
+    prefix = package + ' interventions:'
+    lines = [line.strip() for line in (raw or '').splitlines() if line.strip()]
+    if lines == ['No interventions found for ' + package] or lines == [prefix, 'No intervention found for package ' + package]:
         return {}
-    if len(lines)!=2 or lines[0]!=prefix:
+    if len(lines) != 2 or lines[0] != prefix:
         raise RuntimeError('Missing or unrecognized effective GPU configuration')
-    match=re.fullmatch(r'\[Name:'+re.escape(package)+r' Modes: \{(.*)\}\]',lines[1])
-    if not match:raise RuntimeError('Unknown GPU mode map')
-    result={};rest=match[1]
-    row=re.compile(r'([1-4])=\[Game Mode:([1-4]),Scaling:(-1\.0|[01]\.\d+),Use Angle:(true|false),Fps:(\d*),Loading Boost Duration:(-?\d+)\]')
+    match = re.fullmatch(r'\[Name:' + re.escape(package) + r' Modes: \{(.*)\}\]', lines[1])
+    if not match:
+        raise RuntimeError('Unknown GPU mode map')
+    result = {}
+    rest = match[1]
+    row = re.compile(
+        r'([1-4])=\[Game Mode:([1-4]),Scaling:(-1\.0|[01]\.\d+),Use Angle:(true|false),Fps:(\d*),Loading Boost Duration:(-?\d+)\]'
+    )
     while rest:
-        m=row.match(rest)
-        if not m or m[1]!=m[2] or m[1] in result:raise RuntimeError('Unknown or duplicate GPU mode fields')
-        result[m[1]]={'scale':m[3],'angle':m[4],'fps':m[5],'boost':m[6]}
-        rest=rest[m.end():]
+        m = row.match(rest)
+        if not m or m[1] != m[2] or m[1] in result:
+            raise RuntimeError('Unknown or duplicate GPU mode fields')
+        result[m[1]] = {'scale': m[3], 'angle': m[4], 'fps': m[5], 'boost': m[6]}
+        rest = rest[m.end():]
         if rest:
-            if not rest.startswith(', ') or len(rest)==2:raise RuntimeError('Malformed GPU map')
-            rest=rest[2:]
+            if not rest.startswith(', ') or len(rest) == 2:
+                raise RuntimeError('Malformed GPU map')
+            rest = rest[2:]
     return result
 
 
-def overlay_key(adb,p):
+def overlay_key(adb, p):
     """Read exact key and cross-check against namespace inventory (no raw writes)."""
     game_package(p)
-    raw=adb.run('shell','device_config','list','game_overlay')
-    rows={}
-    for line in raw.splitlines():
-        m=re.fullmatch(r'([A-Za-z0-9_.-]+)=(.*)',line)
-        if not m or m[1] in rows:raise RuntimeError('Unrecognized game_overlay inventory')
-        rows[m[1]]=m[2]
-    value=adb.run('shell','device_config','get','game_overlay',p)
-    if p not in rows and value=='null':return None
-    if p in rows and value==rows[p]:return value
+    raw = adb.run('shell', 'device_config', 'list', 'game_overlay')
+    if not isinstance(raw, str) or _ADB_ERR_RE.search(raw):
+        raise RuntimeError('Unrecognized game_overlay inventory')
+    rows = {}
+    for line in (raw or '').splitlines():
+        cleaned = line.rstrip('\r')
+        if not cleaned.strip():
+            continue
+        k, sep, v = cleaned.partition('=')
+        if not sep or not k or any(ch.isspace() for ch in k) or k in rows:
+            raise RuntimeError('Unrecognized game_overlay inventory')
+        rows[k] = v
+    raw_val = adb.run('shell', 'device_config', 'get', 'game_overlay', p)
+    if not isinstance(raw_val, str) or _ADB_ERR_RE.search(raw_val):
+        raise RuntimeError('Overlay key readback unavailable or inconsistent')
+    value = (raw_val or '').rstrip('\r\n')
+    if p not in rows and value == 'null':
+        return None
+    if p in rows and value == rows[p]:
+        return value
     raise RuntimeError('Overlay key readback unavailable or inconsistent')
 
 
 def single_user(adb):
     # game_overlay is device-wide, so do not modify on multi-user/profile devices.
-    raw=adb.run('shell','pm','list','users')
-    lines=[x.strip() for x in raw.splitlines() if x.strip()]
-    if len(lines)!=2 or lines[0]!='Users:' or not re.fullmatch(r'UserInfo\{0:[^{}:\r\n]+:[0-9a-fA-F]+\} running',lines[1]):
+    raw = adb.run('shell', 'pm', 'list', 'users')
+    lines = [x.strip() for x in (raw or '').splitlines() if x.strip()]
+    if len(lines) != 2 or lines[0] != 'Users:' or not re.fullmatch(r'UserInfo\{0:[^{}:\r\n]+:[0-9a-fA-F]+\} running', lines[1]):
         raise RuntimeError('Single running primary user not established')
 
 
-def snapshot(adb,p):
-    dev=adb.identity();single_user(adb);pin=pin_game_package(adb,p)
-    key=overlay_key(adb,p);cfg=parse_game_config(adb.run('shell','cmd','game','list-configs',p),p)
-    mode=game_status(adb,p)
-    if adb.identity()!=dev or pin_game_package(adb,p)!=pin or overlay_key(adb,p)!=key:
+def snapshot(adb, p):
+    dev = adb.identity()
+    single_user(adb)
+    pin = pin_game_package(adb, p)
+    key = overlay_key(adb, p)
+    cfg = parse_game_config(adb.run('shell', 'cmd', 'game', 'list-configs', p), p)
+    mode = game_status(adb, p)
+    single_user(adb)
+    if adb.identity() != dev or pin_game_package(adb, p) != pin or overlay_key(adb, p) != key:
         raise RuntimeError('Device, package or overlay changed during readback')
-    return {'device':dev,'pin':pin,'key':key,'config':cfg,'mode':mode['current'],'supported':mode['supported']}
+    return {'device': dev, 'pin': pin, 'key': key, 'config': cfg, 'mode': mode['current'], 'supported': mode['supported']}
 
 
 def target_key(scale):
-    if scale not in DOWNSCALES:raise ValueError('Invalid GPU scale')
-    return 'mode=2,downscaleFactor='+scale
+    if scale not in DOWNSCALES:
+        raise ValueError('Invalid GPU scale')
+    return 'mode=2,downscaleFactor=' + scale
 
 
 def expected_config(d):
-    return {**d['baseline'], '2':{'scale':d['scale'],'angle':'false','fps':'','boost':'-1'}}
+    return {**d['baseline'], '2': {'scale': d['scale'], 'angle': 'false', 'fps': '', 'boost': '-1'}}
+
+
+def _validate_baseline_map(baseline):
+    if not isinstance(baseline, dict) or '2' in baseline:
+        return False
+    for mode_id, cfg in baseline.items():
+        if mode_id not in ('1', '3', '4') or not isinstance(cfg, dict):
+            return False
+        if set(cfg) != {'scale', 'angle', 'fps', 'boost'} or not all(isinstance(v, str) for v in cfg.values()):
+            return False
+    return True
 
 
 def _read_cpufreq_clusters(adb):
@@ -278,81 +326,139 @@ def probe_mt8786(adb, packages=GAMES):
     }
 
 
-def preview_gpu_intervention(adb,package,downscale='0.8'):
-    game_package(package);target_key(downscale)
-    st=snapshot(adb,package)
+def preview_gpu_intervention(adb, package, downscale='0.8'):
+    game_package(package)
+    target_key(downscale)
+    st = snapshot(adb, package)
     if st['key'] is not None or '2' in st['config']:
         raise RuntimeError('Existing overlay or performance configuration; preserve')
-    # Never switch modes if we cannot restore the original after deleting our key.
-    return {'schema':'gpu-overlay-1','device':st['device'],'package':package,'pin':st['pin'],
-            'original_mode':st['mode'],'baseline':st['config'],'scale':downscale}
+    if st['mode'] not in MODES or st['mode'] not in st['supported']:
+        raise RuntimeError('Original game mode unsupported or not restorable; preserve')
+    return {
+        'schema': 'gpu-overlay-1',
+        'device': st['device'],
+        'package': package,
+        'pin': st['pin'],
+        'original_mode': st['mode'],
+        'baseline': st['config'],
+        'scale': downscale,
+    }
 
 
-def checked(adb,d):
-    st=snapshot(adb,d['package'])
-    if st['device']!=d['device'] or st['pin']!=d['pin']:
+def checked(adb, d):
+    st = snapshot(adb, d['package'])
+    if st['device'] != d['device'] or st['pin'] != d['pin']:
         raise RuntimeError('Device/package changed; journal retained')
-    if st['mode'] not in (d['original_mode'],'performance') or d['original_mode'] not in st['supported']:
+    if st['mode'] not in (d['original_mode'], 'performance') or d['original_mode'] not in st['supported']:
         raise RuntimeError('External mode change or original unavailable; journal retained')
-    if st['key'] not in (None,target_key(d['scale'])) or st['config'] not in (d['baseline'],expected_config(d)):
+    if st['key'] not in (None, target_key(d['scale'])) or st['config'] not in (d['baseline'], expected_config(d)):
         raise RuntimeError('External config change; journal retained')
     return st
 
 
-def stable(adb,d):
-    st=checked(adb,d)
-    if checked(adb,d)!=st:raise RuntimeError('State changed; journal retained')
+def stable(adb, d):
+    st = checked(adb, d)
+    if checked(adb, d) != st:
+        raise RuntimeError('State changed; journal retained')
     return st
 
 
-def apply_gpu_intervention(adb,journal,package,downscale='0.8'):
+def wait_settled(adb, d, predicate, attempts=SETTLE_ATTEMPTS, delay=SETTLE_DELAY_SEC, sleep=time.sleep):
+    """Bounded read-only settle wait for asynchronous DeviceConfig propagation.
+
+    Never retries writes; raises immediately on readback/ownership errors and
+    verifies back-to-back stability once `predicate(st)` becomes True.
+    """
+    for i in range(max(1, attempts)):
+        st = checked(adb, d)
+        if predicate(st):
+            if checked(adb, d) == st:
+                return st
+        if i + 1 < attempts and delay > 0:
+            sleep(delay)
+    raise RuntimeError("GPU configuration did not settle; journal retained")
+
+
+def apply_gpu_intervention(adb, journal, package, downscale='0.8'):
     with lock(journal):
-        if journal.exists():raise RuntimeError('Existing GPU journal; restore first')
-        d=preview_gpu_intervention(adb,package,downscale)
-        save(journal,d)
-        if preview_gpu_intervention(adb,package,downscale)!=d:raise RuntimeError('Preview changed; journal retained')
-        before=stable(adb,d)
-        if before['key'] is not None or before['config']!=d['baseline'] or before['mode']!=d['original_mode']:
+        if journal.exists():
+            raise RuntimeError('Existing GPU journal; restore first')
+        d = preview_gpu_intervention(adb, package, downscale)
+        save(journal, d)
+        if preview_gpu_intervention(adb, package, downscale) != d:
+            raise RuntimeError('Preview changed; journal retained')
+        before = stable(adb, d)
+        if before['key'] is not None or before['config'] != d['baseline'] or before['mode'] != d['original_mode']:
             raise RuntimeError('Original state changed; journal retained')
-        key=target_key(downscale)
-        adb.run('shell','device_config','put','game_overlay',package,key)
-        after=stable(adb,d)
-        if after['key']!=key or after['config']!=expected_config(d) or after['mode']!=d['original_mode'] or 'performance' not in after['supported']:
+        key = target_key(downscale)
+        exp_cfg = expected_config(d)
+        adb.run('shell', 'device_config', 'put', 'game_overlay', package, key)
+        after = wait_settled(
+            adb,
+            d,
+            lambda st: st['key'] == key and st['config'] == exp_cfg and st['mode'] == d['original_mode'] and 'performance' in st['supported'],
+        )
+        if after['key'] != key or after['config'] != exp_cfg or after['mode'] != d['original_mode'] or 'performance' not in after['supported']:
             raise RuntimeError('Overlay not positively effective; journal retained. Restore after config settles.')
-        if after['mode']!='performance':
-            adb.run('shell','cmd','game','mode','--user','0','performance',package)
-        final=stable(adb,d)
-        if final['key']!=key or final['config']!=expected_config(d) or final['mode']!='performance':
+        if after['mode'] != 'performance':
+            adb.run('shell', 'cmd', 'game', 'mode', '--user', '0', 'performance', package)
+        final = wait_settled(
+            adb,
+            d,
+            lambda st: st['key'] == key and st['config'] == exp_cfg and st['mode'] == 'performance',
+        )
+        if final['key'] != key or final['config'] != exp_cfg or final['mode'] != 'performance':
             raise RuntimeError('GPU config readback failed; journal retained')
-        return {'changed':True,'package':package,'scale':downscale,'readback':final['config'],
-                'note':'Effective configuration verified; restart game manually. Actual rendering and speed unmeasured.'}
+        return {
+            'changed': True,
+            'package': package,
+            'scale': downscale,
+            'readback': final['config'],
+            'note': 'Effective configuration verified; restart game manually. Actual rendering and speed unmeasured.',
+        }
 
 
-def restore_gpu_intervention(adb,journal):
+def restore_gpu_intervention(adb, journal):
     with lock(journal):
-        d=json.loads(journal.read_text(encoding='utf-8'))
-        if not isinstance(d,dict) or set(d)!={'schema','device','package','pin','original_mode','baseline','scale'} or d['schema']!='gpu-overlay-1':
+        try:
+            d = json.loads(journal.read_text(encoding='utf-8'))
+        except Exception as exc:
+            raise RuntimeError('Unsupported or invalid GPU journal; preserve for manual review') from exc
+        if (
+            not isinstance(d, dict)
+            or set(d) != {'schema', 'device', 'package', 'pin', 'original_mode', 'baseline', 'scale'}
+            or d['schema'] != 'gpu-overlay-1'
+        ):
             raise RuntimeError('Unsupported or invalid GPU journal; preserve for manual review')
-        p=game_package(d['package']);key=target_key(d['scale']);orig=d['original_mode']
-        if orig not in MODES or not isinstance(d['baseline'],dict) or '2' in d['baseline']:
+        p = game_package(d['package'])
+        key = target_key(d['scale'])
+        orig = d['original_mode']
+        if orig not in MODES or not _validate_baseline_map(d['baseline']):
             raise RuntimeError('Invalid original config')
-        st=stable(adb,d)
+        # Resume an interrupted delete only after positive baseline readback.
+        st = wait_settled(adb, d, lambda s: (s['key'] == key and
+            (s['mode'] == orig or s['config'] == expected_config(d))) or
+            (s['key'] is None and s['mode'] == orig and s['config'] == d['baseline']))
         if st['key'] is None:
-            if st['mode']!=orig or st['config']!=d['baseline']:
+            if st['mode'] != orig or st['config'] != d['baseline']:
                 raise RuntimeError('Missing key but original state not verified; journal retained')
         else:
-            if st['mode']!=orig:
-                # Never restore a mode on the basis of missing/ignored config.
-                if st['config']!=expected_config(d):raise RuntimeError('GPU ownership uncertain; journal retained')
-                adb.run('shell','cmd','game','mode','--user','0',orig,p)
-                st=stable(adb,d)
-            if st['mode']!=orig or st['key']!=key:
-                raise RuntimeError('Mode or overlay changed; journal retained')
-            adb.run('shell','device_config','delete','game_overlay',p)
-        final=stable(adb,d)
-        if final['key'] is not None or final['mode']!=orig or final['config']!=d['baseline']:
-            raise RuntimeError('Original config not positively restored; journal retained')
-        return {'restored':True,'package':p,'mode':orig,'archive':archive(journal)}
+            if st['mode'] != orig:
+                if st['config'] != expected_config(d):
+                    raise RuntimeError('GPU ownership uncertain; journal retained')
+                adb.run('shell', 'cmd', 'game', 'mode', '--user', '0', orig, p)
+                st = wait_settled(adb, d, lambda s: s['mode'] == orig and s['key'] == key and s['config'] == expected_config(d))
+                if st['mode'] != orig or st['key'] != key:
+                    raise RuntimeError('Mode or overlay changed; journal retained')
+            adb.run('shell', 'device_config', 'delete', 'game_overlay', p)
+            final = wait_settled(
+                adb,
+                d,
+                lambda s: s['key'] is None and s['mode'] == orig and s['config'] == d['baseline'],
+            )
+            if final['key'] is not None or final['mode'] != orig or final['config'] != d['baseline']:
+                raise RuntimeError('Original config not positively restored; journal retained')
+        return {'restored': True, 'package': p, 'mode': orig, 'archive': archive(journal)}
 
 
 def gpu_operation(adb, folder, action, package=None, downscale='0.8'):
